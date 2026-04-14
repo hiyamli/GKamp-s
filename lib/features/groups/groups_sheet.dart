@@ -90,7 +90,7 @@ class _GroupsSheetState extends State<_GroupsSheet> {
                 children: [
                   if (expanded) ...[
                     _ActionBubble(
-                      label: 'Mesaj Gonder',
+                      label: 'Mesaj Gönder',
                       onTap: _openDirectMessage,
                     ),
                     const SizedBox(height: 10),
