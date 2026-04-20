@@ -339,6 +339,8 @@ class GroupItem {
     this.isDirect = false,
     this.mutedUntil,
     this.avatarPath,
+    this.isReadOnly = false,
+    this.readOnlyReason,
   });
 
   final String name;
@@ -350,6 +352,8 @@ class GroupItem {
   final bool isDirect;
   final String? mutedUntil;
   final String? avatarPath;
+  final bool isReadOnly;
+  final String? readOnlyReason;
 
   GroupItem copyWith({
     String? name,
@@ -360,6 +364,8 @@ class GroupItem {
     bool? isDirect,
     String? mutedUntil,
     String? avatarPath,
+    bool? isReadOnly,
+    String? readOnlyReason,
   }) {
     return GroupItem(
       name: name ?? this.name,
@@ -371,6 +377,8 @@ class GroupItem {
       isDirect: isDirect ?? this.isDirect,
       mutedUntil: mutedUntil ?? this.mutedUntil,
       avatarPath: avatarPath ?? this.avatarPath,
+      isReadOnly: isReadOnly ?? this.isReadOnly,
+      readOnlyReason: readOnlyReason ?? this.readOnlyReason,
     );
   }
 
@@ -385,6 +393,8 @@ class GroupItem {
       isDirect: json['isDirect'] as bool? ?? false,
       mutedUntil: json['mutedUntil'] as String?,
       avatarPath: json['avatarPath'] as String?,
+      isReadOnly: json['isReadOnly'] as bool? ?? false,
+      readOnlyReason: json['readOnlyReason'] as String?,
     );
   }
 
@@ -399,6 +409,8 @@ class GroupItem {
       'isDirect': isDirect,
       'mutedUntil': mutedUntil,
       'avatarPath': avatarPath,
+      'isReadOnly': isReadOnly,
+      'readOnlyReason': readOnlyReason,
     };
   }
 }

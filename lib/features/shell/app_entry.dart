@@ -29,8 +29,15 @@ class _KampusAppState extends State<KampusApp> {
     final session = SupabaseService.client.auth.currentSession;
     if (session != null) {
       SupabaseService.resetAppSessionData();
-      await SupabaseService.loadCurrentUserDataToAppState();
+      await SupabaseService.loadInitialUserDataToAppState();
+      unawaited(
+        SupabaseService.warmDeferredUserDataInBackground().then((_) {
+          if (!mounted) return;
+          setState(() {});
+        }),
+      );
     }
+    if (!mounted) return;
     setState(() {
       _authenticated = session != null;
       _initialized = true;
@@ -44,7 +51,13 @@ class _KampusAppState extends State<KampusApp> {
       final session = data.session;
       if (session != null) {
         SupabaseService.resetAppSessionData();
-        await SupabaseService.loadCurrentUserDataToAppState();
+        await SupabaseService.loadInitialUserDataToAppState();
+        unawaited(
+          SupabaseService.warmDeferredUserDataInBackground().then((_) {
+            if (!mounted) return;
+            setState(() {});
+          }),
+        );
       } else {
         SupabaseService.resetAppSessionData();
       }

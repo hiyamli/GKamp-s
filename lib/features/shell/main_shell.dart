@@ -32,6 +32,8 @@ class MainShell extends StatefulWidget {
 
 class _MainShellState extends State<MainShell> {
   final PageController _pageController = PageController();
+  final Set<int> _visitedTabs = <int>{0};
+  final Map<int, Future<void>> _tabLoads = <int, Future<void>>{};
   int index = 0;
   int dmBadge = 0;
   int assignmentBadge = 0;
@@ -42,6 +44,45 @@ class _MainShellState extends State<MainShell> {
   void initState() {
     super.initState();
     _refreshAllBadges();
+    unawaited(_ensureDataForTab(0));
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      unawaited(_prewarmSecondaryTabs());
+    });
+  }
+
+  Future<void> _ensureDataForTab(int tabIndex, {bool force = false}) async {
+    final inflight = _tabLoads[tabIndex];
+    if (inflight != null) {
+      await inflight;
+      return;
+    }
+
+    _visitedTabs.add(tabIndex);
+    final future = SupabaseService.ensureTabDataLoaded(tabIndex, force: force);
+    _tabLoads[tabIndex] = future;
+    try {
+      await future;
+    } finally {
+      _tabLoads.remove(tabIndex);
+    }
+
+    if (!mounted) return;
+    setState(() {
+      _refreshAllBadges();
+    });
+  }
+
+  Future<void> _prewarmSecondaryTabs() async {
+    await Future<void>.delayed(const Duration(milliseconds: 320));
+    if (!mounted) return;
+    if (!_visitedTabs.contains(1)) {
+      await _ensureDataForTab(1);
+    }
+    await Future<void>.delayed(const Duration(milliseconds: 220));
+    if (!mounted) return;
+    if (!_visitedTabs.contains(2)) {
+      await _ensureDataForTab(2);
+    }
   }
 
   void _refreshDmBadge() {
@@ -72,6 +113,7 @@ class _MainShellState extends State<MainShell> {
       index = value;
       _applyBadgeRules(value);
     });
+    unawaited(_ensureDataForTab(value));
     _pageController.animateToPage(
       value,
       duration: const Duration(milliseconds: 220),
@@ -84,6 +126,7 @@ class _MainShellState extends State<MainShell> {
       index = value;
       _applyBadgeRules(value);
     });
+    unawaited(_ensureDataForTab(value));
   }
 
   List<Color> _avatarColors(int selectedIndex) {
@@ -152,14 +195,17 @@ class _MainShellState extends State<MainShell> {
     return CampusScaffold(
       body: Stack(
         children: [
-          AnimatedSwitcher(
-            duration: const Duration(milliseconds: 220),
-            child: PageView(
-              key: const ValueKey('main-shell-page-view'),
-              controller: _pageController,
-              onPageChanged: _onPageChanged,
-              children: pages,
-            ),
+          PageView.builder(
+            key: const ValueKey('main-shell-page-view'),
+            controller: _pageController,
+            onPageChanged: _onPageChanged,
+            itemCount: pages.length,
+            itemBuilder: (context, pageIndex) {
+              return Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 2),
+                child: pages[pageIndex],
+              );
+            },
           ),
           Positioned(
             top: 8,
@@ -203,6 +249,7 @@ class _MainShellState extends State<MainShell> {
         dmBadge: dmBadge,
         assignmentBadge: assignmentBadge,
         announcementBadge: announcementBadge,
+        pageController: _pageController,
       ),
     );
   }

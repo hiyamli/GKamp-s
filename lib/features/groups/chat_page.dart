@@ -37,13 +37,32 @@ class _ChatPageState extends State<ChatPage> {
   int? pendingAttachmentBytes;
   bool _showJumpToBottom = false;
 
+  GroupItem get _currentGroup {
+    for (final group in appRepository.groups) {
+      if (group.name == widget.group.name) return group;
+    }
+    return widget.group;
+  }
+
+  bool get _isReadOnlyConversation => _currentGroup.isReadOnly;
+
   @override
   void initState() {
     super.initState();
     _reloadMessagesFromRepository();
     scrollController.addListener(_onScroll);
     unawaited(_bindRealtime());
-    unawaited(_refreshFromDatabase());
+    final needsImmediateRefresh =
+        messages.isEmpty ||
+        !SupabaseService.isConversationCacheFresh(widget.group.name);
+    if (needsImmediateRefresh) {
+      unawaited(_refreshFromDatabase());
+    } else {
+      Future<void>.delayed(const Duration(milliseconds: 500), () {
+        if (!mounted) return;
+        unawaited(_refreshFromDatabase(keepScrollPosition: true));
+      });
+    }
     WidgetsBinding.instance.addPostFrameCallback((_) => _scrollToBottom());
   }
 
@@ -53,13 +72,19 @@ class _ChatPageState extends State<ChatPage> {
       name,
     ) {
       if (name != '*' && name != widget.group.name) return;
-      unawaited(_refreshFromDatabase(keepScrollPosition: true));
+      unawaited(_refreshFromDatabase(keepScrollPosition: true, force: true));
     });
   }
 
-  Future<void> _refreshFromDatabase({bool keepScrollPosition = false}) async {
+  Future<void> _refreshFromDatabase({
+    bool keepScrollPosition = false,
+    bool force = false,
+  }) async {
     final wasNearBottom = _isNearBottom();
-    await SupabaseService.loadConversationForGroup(widget.group.name);
+    await SupabaseService.loadConversationForGroup(
+      widget.group.name,
+      force: force,
+    );
     if (!mounted) return;
     setState(_reloadMessagesFromRepository);
     if (!keepScrollPosition || wasNearBottom) {
@@ -124,6 +149,7 @@ class _ChatPageState extends State<ChatPage> {
   }
 
   Future<void> _pickDocumentAttachment() async {
+    if (_isReadOnlyConversation) return;
     try {
       final result = await FilePicker.platform.pickFiles(
         allowMultiple: false,
@@ -154,6 +180,7 @@ class _ChatPageState extends State<ChatPage> {
   }
 
   Future<void> _pickImageAttachment() async {
+    if (_isReadOnlyConversation) return;
     try {
       final picked = await _imagePicker.pickImage(
         source: ImageSource.gallery,
@@ -181,6 +208,15 @@ class _ChatPageState extends State<ChatPage> {
   }
 
   Future<void> _openDetails() async {
+    if (_isReadOnlyConversation) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Bu gruptan ayrıldın. Artık grubu düzenleyemezsin.'),
+        ),
+      );
+      return;
+    }
+
     if (widget.group.isDirect) {
       await Navigator.of(context).push(
         MaterialPageRoute(
@@ -218,6 +254,14 @@ class _ChatPageState extends State<ChatPage> {
   }
 
   Future<void> _sendMessage() async {
+    if (_isReadOnlyConversation) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Bu gruptan ayrıldın. Mesaj gönderemezsin.'),
+        ),
+      );
+      return;
+    }
     final text = messageController.text.trim();
     if (text.isEmpty && pendingAttachment == null) return;
 
@@ -506,8 +550,10 @@ class _ChatPageState extends State<ChatPage> {
   @override
   Widget build(BuildContext context) {
     final timeline = _timelineEntries();
+    final readOnly = _isReadOnlyConversation;
     final canSend =
-        messageController.text.trim().isNotEmpty || pendingAttachment != null;
+        !readOnly &&
+        (messageController.text.trim().isNotEmpty || pendingAttachment != null);
     return CampusScaffold(
       body: Stack(
         children: [
@@ -553,7 +599,7 @@ class _ChatPageState extends State<ChatPage> {
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
                             Text(
-                              widget.group.name,
+                              _currentGroup.name,
                               maxLines: 1,
                               overflow: TextOverflow.ellipsis,
                               style: Theme.of(context).textTheme.titleLarge
@@ -565,7 +611,7 @@ class _ChatPageState extends State<ChatPage> {
                             ),
                             const SizedBox(height: 3),
                             Text(
-                              widget.group.memberCount,
+                              _currentGroup.memberCount,
                               style: Theme.of(
                                 context,
                               ).textTheme.bodyMedium?.copyWith(fontSize: 13),
@@ -614,6 +660,25 @@ class _ChatPageState extends State<ChatPage> {
                   itemCount: timeline.length,
                 ),
               ),
+              if (readOnly)
+                Padding(
+                  padding: const EdgeInsets.only(bottom: 8),
+                  child: GlassCard(
+                    child: Row(
+                      children: [
+                        const Icon(CupertinoIcons.lock_fill, size: 16),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: Text(
+                            _currentGroup.readOnlyReason ??
+                                'Bu gruptan ayrıldın. Sadece eski mesajları görebilirsin.',
+                            style: Theme.of(context).textTheme.bodySmall,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
               GlassCard(
                 padding: const EdgeInsets.symmetric(
                   horizontal: 12,
@@ -706,7 +771,10 @@ class _ChatPageState extends State<ChatPage> {
                       children: [
                         FloatingIconButton(
                           icon: CupertinoIcons.plus,
-                          onTap: () => unawaited(_pickDocumentAttachment()),
+                          onTap: () {
+                            if (readOnly) return;
+                            unawaited(_pickDocumentAttachment());
+                          },
                           size: 42,
                           opacity: 0.58,
                         ),
@@ -724,8 +792,9 @@ class _ChatPageState extends State<ChatPage> {
                             child: Row(
                               children: [
                                 IconButton(
-                                  onPressed: () =>
-                                      unawaited(_pickImageAttachment()),
+                                  onPressed: readOnly
+                                      ? null
+                                      : () => unawaited(_pickImageAttachment()),
                                   icon: const Icon(
                                     CupertinoIcons.camera_fill,
                                     size: 18,
@@ -734,6 +803,7 @@ class _ChatPageState extends State<ChatPage> {
                                 Expanded(
                                   child: TextField(
                                     controller: messageController,
+                                    enabled: !readOnly,
                                     onChanged: (_) => setState(() {}),
                                     minLines: 1,
                                     maxLines: 4,

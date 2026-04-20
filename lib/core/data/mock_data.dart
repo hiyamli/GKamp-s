@@ -219,6 +219,8 @@ class MockData {
   static final conversationLastMessage = <String, String>{};
   static final deletedConversationAt = <String, int>{};
   static final hiddenMessageIdsByConversation = <String, Set<String>>{};
+  static final leftConversationGroups = <String, GroupItem>{};
+  static final leftConversationMessages = <String, List<ChatMessage>>{};
 
   static final chatMessages = [
     ChatMessage(

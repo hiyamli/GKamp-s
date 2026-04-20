@@ -28,6 +28,25 @@ class SupabaseService {
   static final Map<String, String> _groupIdByName = <String, String>{};
   static final Map<String, String> _studentIdByNumber = <String, String>{};
   static final Map<String, String> _studentAvatarByNumber = <String, String>{};
+  static final Map<String, String> _profileNameById = <String, String>{};
+  static final Map<String, Map<String, dynamic>> _courseRowsById =
+      <String, Map<String, dynamic>>{};
+
+  static final Map<String, DateTime> _lastFetchAtByKey = <String, DateTime>{};
+  static final Map<String, Future<void>> _inflightByKey =
+      <String, Future<void>>{};
+  static final Map<String, DateTime> _conversationLastFetchAt =
+      <String, DateTime>{};
+
+  static const Duration _ttlProfile = Duration(minutes: 10);
+  static const Duration _ttlCourses = Duration(minutes: 10);
+  static const Duration _ttlSchedules = Duration(minutes: 2);
+  static const Duration _ttlAssignments = Duration(minutes: 2);
+  static const Duration _ttlAnnouncements = Duration(minutes: 2);
+  static const Duration _ttlCalendar = Duration(minutes: 8);
+  static const Duration _ttlStudents = Duration(minutes: 8);
+  static const Duration _ttlMessages = Duration(seconds: 20);
+  static const Duration _ttlMenu = Duration(minutes: 8);
 
   static Future<void> initialize() async {
     await dotenv.load(fileName: ".env");
@@ -64,7 +83,16 @@ class SupabaseService {
     MockData.setConversationLastMessage(const <String, String>{});
     MockData.deletedConversationAt.clear();
     MockData.hiddenMessageIdsByConversation.clear();
+    MockData.leftConversationGroups.clear();
+    MockData.leftConversationMessages.clear();
     _groupIdByName.clear();
+    _studentIdByNumber.clear();
+    _studentAvatarByNumber.clear();
+    _profileNameById.clear();
+    _courseRowsById.clear();
+    _lastFetchAtByKey.clear();
+    _inflightByKey.clear();
+    _conversationLastFetchAt.clear();
   }
 
   static Future<StudentProfile?> fetchCurrentProfile() async {
@@ -97,19 +125,214 @@ class SupabaseService {
     if (!isAuthenticated) return;
     await _ensureTableNamesResolved();
 
+    await loadInitialUserDataToAppState();
+    await warmDeferredUserDataInBackground();
+  }
+
+  static Future<void> loadInitialUserDataToAppState() async {
+    if (!isAuthenticated) return;
+    await _ensureTableNamesResolved();
+
+    await ensureProfileLoaded();
+    await ensureHomeDataLoaded();
+  }
+
+  static Future<void> warmDeferredUserDataInBackground() async {
+    if (!isAuthenticated) return;
+    await _ensureTableNamesResolved();
+
+    await Future.wait([ensureMessagesDataLoaded(), ensureCalendarDataLoaded()]);
+  }
+
+  static Future<void> ensureTabDataLoaded(
+    int tabIndex, {
+    bool force = false,
+  }) async {
+    await _ensureTableNamesResolved();
+    switch (tabIndex) {
+      case 0:
+        await ensureHomeDataLoaded(force: force);
+        return;
+      case 1:
+        await ensureMessagesDataLoaded(force: force);
+        return;
+      case 2:
+        await ensureScheduleDataLoaded(force: force);
+        return;
+      case 3:
+        await ensureAssignmentsDataLoaded(force: force);
+        return;
+      case 4:
+        await ensureAnnouncementsDataLoaded(force: force);
+        return;
+      default:
+        await ensureHomeDataLoaded(force: force);
+        return;
+    }
+  }
+
+  static Future<void> ensureProfileLoaded({bool force = false}) async {
+    if (!isAuthenticated) return;
+    await _ensureTableNamesResolved();
+    await _cachedLoad(
+      key: 'profile',
+      ttl: _ttlProfile,
+      force: force,
+      loader: () => _safeLoad(loadCurrentProfileToAppState),
+    );
+  }
+
+  static Future<void> ensureCoursesLoaded({bool force = false}) async {
+    if (!isAuthenticated) return;
+    await _ensureTableNamesResolved();
+    await _cachedLoad(
+      key: 'courses',
+      ttl: _ttlCourses,
+      force: force,
+      loader: () => _safeLoad(_loadCourses),
+    );
+  }
+
+  static Future<void> ensureScheduleDataLoaded({bool force = false}) async {
+    if (!isAuthenticated) return;
+    await _ensureTableNamesResolved();
+    await ensureCoursesLoaded(force: force);
+    await ensureCalendarDataLoaded(force: force);
+    await _cachedLoad(
+      key: 'schedules',
+      ttl: _ttlSchedules,
+      force: force,
+      loader: () => _safeLoad(_loadSchedules),
+    );
+  }
+
+  static Future<void> ensureAssignmentsDataLoaded({bool force = false}) async {
+    if (!isAuthenticated) return;
+    await _ensureTableNamesResolved();
+    await ensureCoursesLoaded(force: force);
+    await _cachedLoad(
+      key: 'assignments',
+      ttl: _ttlAssignments,
+      force: force,
+      loader: () => _safeLoad(_loadAssignments),
+    );
+  }
+
+  static Future<void> ensureAnnouncementsDataLoaded({
+    bool force = false,
+  }) async {
+    if (!isAuthenticated) return;
+    await _ensureTableNamesResolved();
+    await _cachedLoad(
+      key: 'announcements',
+      ttl: _ttlAnnouncements,
+      force: force,
+      loader: () => _safeLoad(_loadAnnouncements),
+    );
+  }
+
+  static Future<void> ensureCalendarDataLoaded({bool force = false}) async {
+    if (!isAuthenticated) return;
+    await _ensureTableNamesResolved();
+    await _cachedLoad(
+      key: 'calendar',
+      ttl: _ttlCalendar,
+      force: force,
+      loader: () => _safeLoad(_loadCalendarEvents),
+    );
+  }
+
+  static Future<void> ensureStudentsDataLoaded({bool force = false}) async {
+    if (!isAuthenticated) return;
+    await _ensureTableNamesResolved();
+    await _cachedLoad(
+      key: 'students',
+      ttl: _ttlStudents,
+      force: force,
+      loader: () => _safeLoad(_loadStudents),
+    );
+  }
+
+  static Future<void> ensureMenuDataLoaded({bool force = false}) async {
+    if (!isAuthenticated) return;
+    await _ensureTableNamesResolved();
+    await _cachedLoad(
+      key: 'menu',
+      ttl: _ttlMenu,
+      force: force,
+      loader: () => _safeLoad(_loadMenuItems),
+    );
+  }
+
+  static Future<void> ensureHomeDataLoaded({bool force = false}) async {
+    if (!isAuthenticated) return;
+    await _ensureTableNamesResolved();
     await Future.wait([
-      _safeLoad(loadCurrentProfileToAppState),
-      _safeLoad(_loadCourses),
-      _safeLoad(_loadSchedules),
-      _safeLoad(_loadAssignments),
-      _safeLoad(_loadAnnouncements),
-      _safeLoad(_loadCalendarEvents),
-      _safeLoad(_loadStudents),
-      _safeLoad(_loadGroupsAndMembers),
-      _safeLoad(_loadMessagesAndUnreadCounts),
-      _safeLoad(_loadMenuItems),
+      ensureScheduleDataLoaded(force: force),
+      ensureAssignmentsDataLoaded(force: force),
+      ensureAnnouncementsDataLoaded(force: force),
+      ensureMenuDataLoaded(force: force),
     ]);
+  }
+
+  static Future<void> ensureMessagesDataLoaded({bool force = false}) async {
+    if (!isAuthenticated) return;
+    await _ensureTableNamesResolved();
+    await ensureStudentsDataLoaded();
+    await _cachedLoad(
+      key: 'messages-bundle',
+      ttl: _ttlMessages,
+      force: force,
+      loader: () async {
+        await _safeLoad(_loadGroupsAndMembers);
+        await _safeLoad(_loadMessagesAndUnreadCounts);
+      },
+    );
     await _safeLoad(ensureConversationRealtime);
+  }
+
+  static bool isConversationCacheFresh(String groupName) {
+    final fetchedAt = _conversationLastFetchAt[groupName];
+    if (fetchedAt == null) return false;
+    return DateTime.now().difference(fetchedAt) < _ttlMessages;
+  }
+
+  static bool _isFresh(String key, Duration ttl) {
+    final fetchedAt = _lastFetchAtByKey[key];
+    if (fetchedAt == null) return false;
+    return DateTime.now().difference(fetchedAt) < ttl;
+  }
+
+  static Future<void> _cachedLoad({
+    required String key,
+    required Duration ttl,
+    required Future<void> Function() loader,
+    bool force = false,
+  }) async {
+    if (!force && _isFresh(key, ttl)) return;
+
+    final inflight = _inflightByKey[key];
+    if (inflight != null) {
+      await inflight;
+      return;
+    }
+
+    final completer = Completer<void>();
+    _inflightByKey[key] = completer.future;
+    var success = false;
+    try {
+      await loader();
+      success = true;
+      completer.complete();
+    } catch (error, stackTrace) {
+      completer.completeError(error, stackTrace);
+      rethrow;
+    } finally {
+      if (success) {
+        _lastFetchAtByKey[key] = DateTime.now();
+      }
+      _inflightByKey.remove(key);
+    }
   }
 
   static Future<void> ensureConversationRealtime() async {
@@ -189,11 +412,10 @@ class SupabaseService {
     MockData.resetStudent();
   }
 
-  static Future<void> refreshMessagesData() async {
+  static Future<void> refreshMessagesData({bool force = true}) async {
     if (!isAuthenticated) return;
     await _ensureTableNamesResolved();
-    await _safeLoad(_loadGroupsAndMembers);
-    await _safeLoad(_loadMessagesAndUnreadCounts);
+    await ensureMessagesDataLoaded(force: force);
   }
 
   static Future<void> loadMembersForGroup(String groupName) async {
@@ -329,6 +551,13 @@ class SupabaseService {
       return;
     }
 
+    final existingMessages = List<ChatMessage>.from(
+      MockData.conversationMessages[groupName] ?? const <ChatMessage>[],
+    );
+    final existingMembers = List<StudentOption>.from(
+      MockData.groupMembers[groupName] ?? const <StudentOption>[],
+    );
+
     try {
       await client.from(_tblMessages).insert({
         'group_id': groupId,
@@ -380,13 +609,37 @@ class SupabaseService {
       // Ignore unread cleanup errors.
     }
 
-    MockData.groups.removeWhere((group) => group.name == groupName);
-    MockData.groupMembers.remove(groupName);
-    MockData.conversationMessages.remove(groupName);
-    MockData.unreadConversationCounts.remove(groupName);
-    MockData.conversationPinned.remove(groupName);
-    MockData.conversationLastActivity.remove(groupName);
-    MockData.conversationLastMessage.remove(groupName);
+    final readOnlyGroup = group.copyWith(
+      isReadOnly: true,
+      readOnlyReason: 'Gruptan ayrıldın',
+      memberCount: 'Gruptan ayrıldın',
+    );
+
+    MockData.leftConversationGroups[groupName] = readOnlyGroup;
+    MockData.leftConversationMessages[groupName] = existingMessages;
+
+    final existingIndex = MockData.groups.indexWhere(
+      (item) => item.name == groupName,
+    );
+    if (existingIndex == -1) {
+      MockData.groups.insert(0, readOnlyGroup);
+    } else {
+      MockData.groups[existingIndex] = readOnlyGroup;
+    }
+    MockData.groupMembers[groupName] = existingMembers;
+    MockData.conversationMessages[groupName] = existingMessages;
+    MockData.unreadConversationCounts[groupName] = 0;
+
+    if (existingMessages.isNotEmpty) {
+      MockData.conversationLastMessage[groupName] =
+          existingMessages.last.message;
+      final lastAt = existingMessages.last.createdAt;
+      if (lastAt != null) {
+        MockData.conversationLastActivity[groupName] =
+            lastAt.millisecondsSinceEpoch;
+      }
+    }
+
     _groupIdByName.remove(groupName);
   }
 
@@ -404,6 +657,8 @@ class SupabaseService {
   static void hideConversationLocally(String groupName) {
     MockData.deletedConversationAt[groupName] =
         DateTime.now().millisecondsSinceEpoch;
+    MockData.leftConversationGroups.remove(groupName);
+    MockData.leftConversationMessages.remove(groupName);
     removeConversationLocal(groupName);
   }
 
@@ -601,12 +856,31 @@ class SupabaseService {
     MockData.conversationPinned[groupName] = !current;
   }
 
-  static Future<void> loadConversationForGroup(String groupName) async {
+  static Future<void> loadConversationForGroup(
+    String groupName, {
+    bool force = false,
+  }) async {
     if (!isAuthenticated) return;
     await _ensureTableNamesResolved();
 
+    if (!force &&
+        isConversationCacheFresh(groupName) &&
+        MockData.conversationMessages.containsKey(groupName)) {
+      return;
+    }
+
     final groupId = await _resolveGroupIdByName(groupName);
-    if (groupId == null) return;
+    if (groupId == null) {
+      final archived = MockData.leftConversationMessages[groupName];
+      if (archived != null) {
+        MockData.conversationMessages[groupName] = List<ChatMessage>.from(
+          archived,
+        );
+        MockData.unreadConversationCounts[groupName] = 0;
+        _conversationLastFetchAt[groupName] = DateTime.now();
+      }
+      return;
+    }
 
     final messageRows = await client
         .from(_tblMessages)
@@ -621,22 +895,29 @@ class SupabaseService {
         .whereType<String>()
         .toSet()
         .toList();
-    final senderRows = senderIds.isEmpty
-        ? <Map<String, dynamic>>[]
-        : await client
-              .from(_tblProfiles)
-              .select('id, full_name')
-              .inFilter('id', senderIds);
-    final senderNameById = <String, String>{
-      for (final row in senderRows)
-        if (row['id'] != null)
-          row['id'] as String: (row['full_name'] as String?) ?? 'Öğrenci',
-    };
+    final unknownSenderIds = senderIds
+        .where((id) => !_profileNameById.containsKey(id))
+        .toList();
+    if (unknownSenderIds.isNotEmpty) {
+      try {
+        final senderRows = await client
+            .from(_tblProfiles)
+            .select('id, full_name')
+            .inFilter('id', unknownSenderIds);
+        for (final row in senderRows) {
+          final id = row['id'] as String?;
+          if (id == null || id.isEmpty) continue;
+          _profileNameById[id] = (row['full_name'] as String?) ?? 'Öğrenci';
+        }
+      } catch (_) {
+        // Keep fallback sender labels.
+      }
+    }
 
     final messages = messageRows
         .map((row) {
           final senderName =
-              senderNameById[row['sender_profile_id'] as String? ?? ''] ??
+              _profileNameById[row['sender_profile_id'] as String? ?? ''] ??
               ((row['sender_profile_id'] as String?) == currentUserId
                   ? MockData.student.name
                   : 'Öğrenci');
@@ -675,20 +956,13 @@ class SupabaseService {
             createdAt.millisecondsSinceEpoch;
       }
     }
+    _conversationLastFetchAt[groupName] = DateTime.now();
   }
 
-  static Future<void> loadAllConversationPreviews() async {
+  static Future<void> loadAllConversationPreviews({bool force = false}) async {
     if (!isAuthenticated) return;
     await _ensureTableNamesResolved();
-    await refreshMessagesData();
-    final groupNames = MockData.groups.map((group) => group.name).toList();
-    for (final groupName in groupNames) {
-      try {
-        await loadConversationForGroup(groupName);
-      } catch (_) {
-        // Continue loading previews for remaining groups.
-      }
-    }
+    await ensureMessagesDataLoaded(force: force);
   }
 
   static Future<bool> setGroupAvatarPath({
@@ -751,7 +1025,7 @@ class SupabaseService {
     var groupId = _groupIdByName[groupName];
     if (groupId != null) return groupId;
 
-    await _safeLoad(_loadGroupsAndMembers);
+    await ensureMessagesDataLoaded();
     groupId = _groupIdByName[groupName];
     if (groupId != null) return groupId;
 
@@ -887,9 +1161,21 @@ class SupabaseService {
   }) async {
     await _ensureTableNamesResolved();
     if (!isAuthenticated) return;
+    GroupItem? targetGroup;
+    for (final group in MockData.groups) {
+      if (group.name == groupName) {
+        targetGroup = group;
+        break;
+      }
+    }
+    if (targetGroup != null && targetGroup.isReadOnly) {
+      throw Exception('Bu gruptan ayrıldın. Mesaj gönderemezsin.');
+    }
     final groupId = _groupIdByName[groupName];
     final userId = currentUserId!;
-    if (groupId == null) return;
+    if (groupId == null) {
+      throw Exception('Bu konuşma artık aktif değil.');
+    }
 
     await client.from(_tblMessages).insert({
       'group_id': groupId,
@@ -926,9 +1212,12 @@ class SupabaseService {
     if (!isAuthenticated) return;
     final userId = currentUserId!;
 
-    final targetProfileId = _studentIdByNumber[target.number];
+    final targetProfileId = await _resolveTargetProfileId(target);
     if (targetProfileId == null) {
       throw Exception('Seçilen kullanıcı profil kimliği bulunamadı.');
+    }
+    if (targetProfileId == userId) {
+      throw Exception('Kendine direkt mesaj gönderemezsin.');
     }
 
     final targetProfile = await client
@@ -1061,6 +1350,64 @@ class SupabaseService {
     _conversationEventsController.add(directName);
   }
 
+  static Future<String?> _resolveTargetProfileId(StudentOption target) async {
+    await ensureStudentsDataLoaded();
+
+    final cached = _studentIdByNumber[target.number];
+    if (cached != null && cached.isNotEmpty) {
+      return cached;
+    }
+
+    try {
+      final byStudentNumber = await client
+          .from(_tblProfiles)
+          .select('id, student_number, full_name, avatar_path')
+          .eq('student_number', target.number)
+          .limit(1)
+          .maybeSingle();
+      final id = byStudentNumber?['id'] as String?;
+      if (id != null && id.isNotEmpty) {
+        _studentIdByNumber[target.number] = id;
+        final avatar = byStudentNumber?['avatar_path'] as String?;
+        if (avatar != null && avatar.isNotEmpty) {
+          _studentAvatarByNumber[target.number] = avatar;
+        }
+        _profileNameById[id] =
+            (byStudentNumber?['full_name'] as String?) ?? target.name;
+        return id;
+      }
+    } catch (_) {
+      // Continue with name fallback.
+    }
+
+    try {
+      final byName = await client
+          .from(_tblProfiles)
+          .select('id, student_number, full_name, avatar_path')
+          .eq('full_name', target.name)
+          .limit(1)
+          .maybeSingle();
+      final id = byName?['id'] as String?;
+      if (id != null && id.isNotEmpty) {
+        final resolvedNumber =
+            (byName?['student_number'] as String?)?.trim() ?? target.number;
+        _studentIdByNumber[resolvedNumber] = id;
+        _studentIdByNumber[target.number] = id;
+        final avatar = byName?['avatar_path'] as String?;
+        if (avatar != null && avatar.isNotEmpty) {
+          _studentAvatarByNumber[resolvedNumber] = avatar;
+          _studentAvatarByNumber[target.number] = avatar;
+        }
+        _profileNameById[id] = (byName?['full_name'] as String?) ?? target.name;
+        return id;
+      }
+    } catch (_) {
+      // Return null; caller will surface error.
+    }
+
+    return null;
+  }
+
   static Future<void> createGroup({
     required String name,
     required String topic,
@@ -1132,6 +1479,14 @@ class SupabaseService {
         .select()
         .order('title', ascending: true);
 
+    _courseRowsById
+      ..clear()
+      ..addEntries(
+        rows
+            .where((row) => row['id'] != null)
+            .map((row) => MapEntry(row['id'] as String, row)),
+      );
+
     final courseTitles = rows
         .map((row) => (row['title'] as String?)?.trim())
         .whereType<String>()
@@ -1145,13 +1500,10 @@ class SupabaseService {
     final userId = currentUserId;
     if (userId == null) return;
 
-    final courseRows = await client
-        .from(_tblCourses)
-        .select('id, title, instructor, credit, ects');
-    final coursesById = <String, Map<String, dynamic>>{
-      for (final row in courseRows)
-        if (row['id'] != null) row['id'] as String: row,
-    };
+    if (_courseRowsById.isEmpty) {
+      await _safeLoad(_loadCourses);
+    }
+    final coursesById = Map<String, Map<String, dynamic>>.from(_courseRowsById);
 
     final rows = await client
         .from(_tblScheduleItems)
@@ -1186,7 +1538,10 @@ class SupabaseService {
     final userId = currentUserId;
     if (userId == null) return;
 
-    final courseRows = await client.from(_tblCourses).select('id, title');
+    if (_courseRowsById.isEmpty) {
+      await _safeLoad(_loadCourses);
+    }
+    final courseRows = _courseRowsById.values;
     final courseTitleById = <String, String>{
       for (final row in courseRows)
         if (row['id'] != null)
@@ -1264,6 +1619,7 @@ class SupabaseService {
     final rows = await client.from(_tblProfiles).select();
     _studentIdByNumber.clear();
     _studentAvatarByNumber.clear();
+    _profileNameById.clear();
     final students = rows.map((row) {
       final rawStudentNumber = (row['student_number'] as String?)?.trim();
       final profileId = row['id'] as String?;
@@ -1277,6 +1633,12 @@ class SupabaseService {
       final avatarPath = row['avatar_path'] as String?;
       if (avatarPath != null && avatarPath.isNotEmpty) {
         _studentAvatarByNumber[studentNumber] = avatarPath;
+      }
+      if (profileId != null) {
+        _profileNameById[profileId] =
+            (row['full_name'] as String?) ??
+            (row['student_number'] as String?) ??
+            'Öğrenci';
       }
       return StudentOption(
         name:
@@ -1306,8 +1668,11 @@ class SupabaseService {
         .whereType<String>()
         .toList();
     if (groupIds.isEmpty) {
-      MockData.setGroups(const <GroupItem>[]);
+      MockData.setGroups(MockData.leftConversationGroups.values);
       MockData.setGroupMembers(const <String, List<StudentOption>>{});
+      for (final entry in MockData.leftConversationGroups.entries) {
+        MockData.groupMembers[entry.key] = <StudentOption>[];
+      }
       return;
     }
 
@@ -1347,7 +1712,12 @@ class SupabaseService {
       );
     }
 
-    MockData.setGroups(groups);
+    final mergedGroups = <GroupItem>[...groups];
+    for (final left in MockData.leftConversationGroups.values) {
+      final exists = mergedGroups.any((item) => item.name == left.name);
+      if (!exists) mergedGroups.add(left);
+    }
+    MockData.setGroups(mergedGroups);
 
     final groupMemberRows = await client
         .from(_tblGroupMembers)
@@ -1371,16 +1741,14 @@ class SupabaseService {
     };
 
     final membersByGroup = <String, List<StudentOption>>{};
+    final groupNameById = <String, String>{
+      for (final entry in _groupIdByName.entries) entry.value: entry.key,
+    };
     for (final row in groupMemberRows) {
       final groupId = row['group_id'] as String?;
       final profile = profileById[row['profile_id'] as String? ?? ''];
       if (groupId == null || profile == null) continue;
-      final name = _groupIdByName.entries
-          .firstWhere(
-            (entry) => entry.value == groupId,
-            orElse: () => const MapEntry('', ''),
-          )
-          .key;
+      final name = groupNameById[groupId] ?? '';
       if (name.isEmpty) continue;
       final member = StudentOption(
         name: (profile['full_name'] as String?) ?? 'Öğrenci',
@@ -1390,13 +1758,22 @@ class SupabaseService {
       membersByGroup.putIfAbsent(name, () => <StudentOption>[]).add(member);
     }
 
+    for (final leftName in MockData.leftConversationGroups.keys) {
+      membersByGroup.putIfAbsent(leftName, () => <StudentOption>[]);
+    }
+
     MockData.setGroupMembers(membersByGroup);
   }
 
   static Future<void> _loadMessagesAndUnreadCounts() async {
     if (_groupIdByName.isEmpty || currentUserId == null) {
-      MockData.setConversationMessages(const <String, List<ChatMessage>>{});
+      MockData.setConversationMessages(
+        Map<String, List<ChatMessage>>.from(MockData.leftConversationMessages),
+      );
       MockData.setUnreadConversationCounts(const <String, int>{});
+      for (final leftName in MockData.leftConversationGroups.keys) {
+        MockData.unreadConversationCounts[leftName] = 0;
+      }
       return;
     }
     final groupIds = _groupIdByName.values.toList();
@@ -1429,15 +1806,13 @@ class SupabaseService {
     final messagesByGroup = <String, List<ChatMessage>>{};
     final lastActivityByGroup = <String, int>{};
     final lastMessageByGroup = <String, String>{};
+    final groupNameById = <String, String>{
+      for (final entry in _groupIdByName.entries) entry.value: entry.key,
+    };
     for (final row in messageRows) {
       final groupId = row['group_id'] as String?;
       if (groupId == null) continue;
-      final groupName = _groupIdByName.entries
-          .firstWhere(
-            (entry) => entry.value == groupId,
-            orElse: () => const MapEntry('', ''),
-          )
-          .key;
+      final groupName = groupNameById[groupId] ?? '';
       if (groupName.isEmpty) continue;
 
       final senderName =
@@ -1486,6 +1861,26 @@ class SupabaseService {
     MockData.setConversationLastActivity(lastActivityByGroup);
     MockData.setConversationLastMessage(lastMessageByGroup);
 
+    for (final entry in MockData.leftConversationMessages.entries) {
+      messagesByGroup[entry.key] = List<ChatMessage>.from(entry.value);
+      if (entry.value.isNotEmpty) {
+        lastMessageByGroup[entry.key] = entry.value.last.message;
+        final createdAt = entry.value.last.createdAt;
+        if (createdAt != null) {
+          lastActivityByGroup[entry.key] = createdAt.millisecondsSinceEpoch;
+        }
+      }
+    }
+
+    MockData.setConversationMessages(messagesByGroup);
+    MockData.setConversationLastActivity(lastActivityByGroup);
+    MockData.setConversationLastMessage(lastMessageByGroup);
+
+    final now = DateTime.now();
+    for (final groupName in messagesByGroup.keys) {
+      _conversationLastFetchAt[groupName] = now;
+    }
+
     if (MockData.deletedConversationAt.isNotEmpty) {
       final toHide = <String>[];
       for (final entry in MockData.deletedConversationAt.entries) {
@@ -1520,16 +1915,19 @@ class SupabaseService {
     for (final row in unreadRows) {
       final groupId = row['group_id'] as String?;
       if (groupId == null) continue;
-      final groupName = _groupIdByName.entries
-          .firstWhere(
-            (entry) => entry.value == groupId,
-            orElse: () => const MapEntry('', ''),
-          )
-          .key;
+      final groupName = groupNameById[groupId] ?? '';
       if (groupName.isNotEmpty) {
+        if (MockData.leftConversationGroups.containsKey(groupName)) {
+          unreadByName[groupName] = 0;
+          continue;
+        }
         if (MockData.deletedConversationAt.containsKey(groupName)) continue;
         unreadByName[groupName] = (row['unread_count'] as int?) ?? 0;
       }
+    }
+
+    for (final leftName in MockData.leftConversationGroups.keys) {
+      unreadByName[leftName] = 0;
     }
     MockData.setUnreadConversationCounts(unreadByName);
   }
@@ -1586,42 +1984,42 @@ class SupabaseService {
   static Future<void> _ensureTableNamesResolved() async {
     if (_tableNamesResolved) return;
 
-    _tblProfiles = await _pickExistingTable('profiller', 'profiles');
-    _tblCourses = await _pickExistingTable('dersler', 'courses');
+    _tblProfiles = await _pickExistingTable('profiles', 'profiller');
+    _tblCourses = await _pickExistingTable('courses', 'dersler');
     _tblScheduleItems = await _pickExistingTable(
-      'ders_programi',
       'schedule_items',
+      'ders_programi',
     );
-    _tblAssignments = await _pickExistingTable('odevler', 'assignments');
-    _tblAnnouncements = await _pickExistingTable('duyurular', 'announcements');
+    _tblAssignments = await _pickExistingTable('assignments', 'odevler');
+    _tblAnnouncements = await _pickExistingTable('announcements', 'duyurular');
     _tblCalendarEvents = await _pickExistingTable(
-      'akademik_takvim',
       'calendar_events',
+      'akademik_takvim',
     );
-    _tblGroups = await _pickExistingTable('gruplar', 'groups');
+    _tblGroups = await _pickExistingTable('groups', 'gruplar');
     _tblGroupMembers = await _pickExistingTable(
-      'grup_uyeleri',
       'group_members',
+      'grup_uyeleri',
     );
-    _tblMessages = await _pickExistingTable('mesajlar', 'messages');
+    _tblMessages = await _pickExistingTable('messages', 'mesajlar');
     _tblUnreadCounts = await _pickExistingTable(
-      'okunmayan_mesaj_sayilari',
       'unread_conversation_counts',
+      'okunmayan_mesaj_sayilari',
     );
-    _tblMenuItems = await _pickExistingTable('menu_ogeleri', 'menu_items');
+    _tblMenuItems = await _pickExistingTable('menu_items', 'menu_ogeleri');
 
     _tableNamesResolved = true;
   }
 
   static Future<String> _pickExistingTable(
-    String turkish,
-    String english,
+    String preferred,
+    String fallback,
   ) async {
     try {
-      await client.from(turkish).select('id').limit(1);
-      return turkish;
+      await client.from(preferred).select('id').limit(1);
+      return preferred;
     } catch (_) {
-      return english;
+      return fallback;
     }
   }
 }

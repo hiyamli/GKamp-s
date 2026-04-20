@@ -28,7 +28,6 @@ class _MessagesPageState extends State<MessagesPage> {
   bool expanded = false;
   bool _loadingPreviews = false;
   String _query = '';
-  Timer? _pendingDeleteTimer;
   Timer? _realtimeDebounce;
   _ConversationSnapshot? _pendingSnapshot;
   StreamSubscription<String>? _conversationSubscription;
@@ -42,7 +41,6 @@ class _MessagesPageState extends State<MessagesPage> {
 
   @override
   void dispose() {
-    _pendingDeleteTimer?.cancel();
     _realtimeDebounce?.cancel();
     _conversationSubscription?.cancel();
     super.dispose();
@@ -53,16 +51,19 @@ class _MessagesPageState extends State<MessagesPage> {
     _conversationSubscription = SupabaseService.conversationEvents.listen((_) {
       _realtimeDebounce?.cancel();
       _realtimeDebounce = Timer(const Duration(milliseconds: 400), () async {
-        await _ensurePreviewsLoaded();
+        await _ensurePreviewsLoaded(force: true);
       });
     });
   }
 
-  Future<void> _ensurePreviewsLoaded() async {
+  Future<void> _ensurePreviewsLoaded({bool force = false}) async {
     if (_loadingPreviews) return;
     _loadingPreviews = true;
-    await SupabaseService.loadAllConversationPreviews();
-    _loadingPreviews = false;
+    try {
+      await SupabaseService.loadAllConversationPreviews(force: force);
+    } finally {
+      _loadingPreviews = false;
+    }
     if (!mounted) return;
     setState(() {});
     widget.onDataChanged?.call();
@@ -93,23 +94,29 @@ class _MessagesPageState extends State<MessagesPage> {
   }
 
   Future<void> _openChat(GroupItem group) async {
-    try {
-      await SupabaseService.markConversationRead(group.name);
-    } catch (_) {
-      // Ignore read-mark errors.
-    }
-    try {
-      await SupabaseService.loadConversationForGroup(group.name);
-    } catch (_) {
-      // Ignore preload errors.
-    }
+    await Future.wait([
+      Future<void>(() async {
+        try {
+          await SupabaseService.markConversationRead(group.name);
+        } catch (_) {
+          // Ignore read-mark errors.
+        }
+      }),
+      Future<void>(() async {
+        try {
+          await SupabaseService.loadConversationForGroup(group.name);
+        } catch (_) {
+          // Ignore preload errors.
+        }
+      }),
+    ]);
 
     if (!mounted) return;
     await Navigator.of(
       context,
     ).push(MaterialPageRoute(builder: (_) => ChatPage(group: group)));
 
-    await SupabaseService.refreshMessagesData();
+    await SupabaseService.loadAllConversationPreviews(force: true);
     if (!mounted) return;
     setState(() {});
     widget.onDataChanged?.call();
@@ -174,7 +181,6 @@ class _MessagesPageState extends State<MessagesPage> {
   }
 
   Future<void> _deleteConversationWithUndo(GroupItem group) async {
-    _pendingDeleteTimer?.cancel();
     _pendingSnapshot = _ConversationSnapshot.fromGroup(group);
 
     setState(() {
@@ -184,14 +190,13 @@ class _MessagesPageState extends State<MessagesPage> {
 
     final messenger = ScaffoldMessenger.of(context);
     messenger.hideCurrentSnackBar();
-    messenger.showSnackBar(
+    final controller = messenger.showSnackBar(
       SnackBar(
         content: const Text('Sohbet silindi.'),
-        duration: const Duration(seconds: 5),
+        duration: const Duration(seconds: 4),
         action: SnackBarAction(
           label: 'Geri Al',
           onPressed: () {
-            _pendingDeleteTimer?.cancel();
             final snapshot = _pendingSnapshot;
             _pendingSnapshot = null;
             if (snapshot != null && mounted) {
@@ -203,23 +208,28 @@ class _MessagesPageState extends State<MessagesPage> {
       ),
     );
 
-    _pendingDeleteTimer = Timer(const Duration(seconds: 5), () async {
-      final snapshot = _pendingSnapshot;
-      _pendingSnapshot = null;
-      if (snapshot == null) return;
-      await SupabaseService.deleteConversationForCurrentUser(snapshot.group);
-      if (!mounted) return;
-      setState(() {});
-      widget.onDataChanged?.call();
-    });
+    unawaited(
+      controller.closed.then((reason) async {
+        if (reason == SnackBarClosedReason.action) return;
+        final snapshot = _pendingSnapshot;
+        _pendingSnapshot = null;
+        if (snapshot == null) return;
+        await SupabaseService.deleteConversationForCurrentUser(snapshot.group);
+        if (!mounted) return;
+        setState(() {});
+        widget.onDataChanged?.call();
+      }),
+    );
   }
 
   Future<void> _openDirectMessage() async {
+    await SupabaseService.ensureStudentsDataLoaded();
+    if (!mounted) return;
     final created = await Navigator.of(context).push<GroupItem>(
       MaterialPageRoute(builder: (_) => const DirectMessagePage()),
     );
     if (created != null && mounted) {
-      await SupabaseService.loadAllConversationPreviews();
+      await SupabaseService.loadAllConversationPreviews(force: true);
       setState(() {});
       widget.onDataChanged?.call();
     }
@@ -230,7 +240,7 @@ class _MessagesPageState extends State<MessagesPage> {
       MaterialPageRoute(builder: (_) => const CreateGroupPage()),
     );
     if (created != null && mounted) {
-      await SupabaseService.loadAllConversationPreviews();
+      await SupabaseService.loadAllConversationPreviews(force: true);
       setState(() {});
       widget.onDataChanged?.call();
     }
@@ -253,7 +263,7 @@ class _MessagesPageState extends State<MessagesPage> {
           padding: const EdgeInsets.fromLTRB(0, 16, 0, 120),
           children: [
             const SectionHeader(
-              title: 'DM Kutusu',
+              title: 'Sohbetler',
               subtitle: 'Gruplar ve direkt mesajlar',
             ),
             const SizedBox(height: 12),
@@ -397,6 +407,10 @@ class _ConversationSnapshot {
 
   void restore() {
     MockData.deletedConversationAt.remove(group.name);
+    if (group.isReadOnly) {
+      MockData.leftConversationGroups[group.name] = group;
+      MockData.leftConversationMessages[group.name] = messages;
+    }
     appRepository.groups.insert(0, group);
     appRepository.groupMembers[group.name] = members;
     appRepository.conversationMessages[group.name] = messages;
@@ -496,7 +510,9 @@ class _GroupCard extends StatelessWidget {
                     ),
                     const SizedBox(height: 3),
                     Text(
-                      previewText,
+                      group.isReadOnly
+                          ? (group.readOnlyReason ?? 'Bu gruptan ayrıldın')
+                          : previewText,
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                       style: Theme.of(context).textTheme.bodyMedium?.copyWith(

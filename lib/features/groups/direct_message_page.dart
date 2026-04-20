@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/cupertino.dart';
 import 'package:flutter/material.dart';
 
@@ -22,6 +24,19 @@ class _DirectMessagePageState extends State<DirectMessagePage> {
   final TextEditingController messageController = TextEditingController();
   String? selectedStudentNumber;
   bool isSending = false;
+  bool _loadingStudents = true;
+
+  @override
+  void initState() {
+    super.initState();
+    unawaited(_ensureStudentsLoaded());
+  }
+
+  Future<void> _ensureStudentsLoaded() async {
+    await SupabaseService.ensureStudentsDataLoaded();
+    if (!mounted) return;
+    setState(() => _loadingStudents = false);
+  }
 
   @override
   void dispose() {
@@ -31,7 +46,9 @@ class _DirectMessagePageState extends State<DirectMessagePage> {
 
   Future<void> _send() async {
     if (isSending) return;
-    if (selectedStudentNumber == null || messageController.text.trim().isEmpty) {
+    if (_loadingStudents) return;
+    if (selectedStudentNumber == null ||
+        messageController.text.trim().isEmpty) {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(content: Text('Bir kişi sec ve mesaj yaz.')),
       );
@@ -40,9 +57,12 @@ class _DirectMessagePageState extends State<DirectMessagePage> {
 
     setState(() => isSending = true);
     try {
-      final selected = appRepository.students.firstWhere(
-        (student) => student.number == selectedStudentNumber,
-      );
+      final selected = appRepository.students
+          .where((student) => student.number == selectedStudentNumber)
+          .firstOrNull;
+      if (selected == null) {
+        throw Exception('Seçilen kullanıcı bulunamadı. Listeyi yenileyin.');
+      }
 
       await SupabaseService.createDirectMessage(
         target: selected,
@@ -63,9 +83,7 @@ class _DirectMessagePageState extends State<DirectMessagePage> {
 
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text('Mesaj ${selected.name} kişisine gönderildi.'),
-        ),
+        SnackBar(content: Text('Mesaj ${selected.name} kişisine gönderildi.')),
       );
       Navigator.of(context).pop(dm);
     } catch (error) {
@@ -80,6 +98,14 @@ class _DirectMessagePageState extends State<DirectMessagePage> {
 
   @override
   Widget build(BuildContext context) {
+    final students = appRepository.students
+        .where(
+          (student) =>
+              student.number != appRepository.student.number ||
+              student.name != appRepository.student.name,
+        )
+        .toList();
+
     return CampusScaffold(
       body: CustomScrollView(
         slivers: [
@@ -94,43 +120,63 @@ class _DirectMessagePageState extends State<DirectMessagePage> {
                   badges: [HeroCardBadge(label: 'Hizli DM')],
                 ),
                 const SizedBox(height: 18),
-                ...appRepository.students
-                    .where(
-                      (student) =>
-                          student.number != appRepository.student.number ||
-                          student.name != appRepository.student.name,
-                    )
-                    .map(
-                      (student) => Padding(
-                        padding: const EdgeInsets.only(bottom: 10),
-                        child: GestureDetector(
-                          onTap: () =>
-                              setState(
-                                () => selectedStudentNumber = student.number,
+                if (_loadingStudents && students.isEmpty)
+                  const Padding(
+                    padding: EdgeInsets.symmetric(vertical: 10),
+                    child: GlassCard(
+                      child: Row(
+                        children: [
+                          SizedBox(
+                            width: 16,
+                            height: 16,
+                            child: CircularProgressIndicator(strokeWidth: 2),
+                          ),
+                          SizedBox(width: 10),
+                          Expanded(child: Text('Kişiler yükleniyor...')),
+                        ],
+                      ),
+                    ),
+                  )
+                else if (students.isEmpty)
+                  const Padding(
+                    padding: EdgeInsets.symmetric(vertical: 10),
+                    child: GlassCard(
+                      child: Text(
+                        'Mesaj gönderebileceğin başka kullanıcı bulunamadı.',
+                      ),
+                    ),
+                  )
+                else
+                  ...students.map(
+                    (student) => Padding(
+                      padding: const EdgeInsets.only(bottom: 10),
+                      child: GestureDetector(
+                        onTap: () => setState(
+                          () => selectedStudentNumber = student.number,
+                        ),
+                        child: GlassCard(
+                          child: Row(
+                            children: [
+                              const Icon(CupertinoIcons.person_crop_circle),
+                              const SizedBox(width: 12),
+                              Expanded(
+                                child: Text(
+                                  '${student.name} • ${student.role}',
+                                ),
                               ),
-                          child: GlassCard(
-                            child: Row(
-                              children: [
-                                const Icon(CupertinoIcons.person_crop_circle),
-                                const SizedBox(width: 12),
-                                Expanded(
-                                  child: Text(
-                                    '${student.name} • ${student.role}',
-                                  ),
+                              IgnorePointer(
+                                child: Checkbox(
+                                  value:
+                                      selectedStudentNumber == student.number,
+                                  onChanged: (_) {},
                                 ),
-                                IgnorePointer(
-                                  child: Checkbox(
-                                    value:
-                                        selectedStudentNumber == student.number,
-                                    onChanged: (_) {},
-                                  ),
-                                ),
-                              ],
-                            ),
+                              ),
+                            ],
                           ),
                         ),
                       ),
                     ),
+                  ),
                 const SizedBox(height: 10),
                 GlassCard(
                   child: InputField(
@@ -143,9 +189,7 @@ class _DirectMessagePageState extends State<DirectMessagePage> {
                 const SizedBox(height: 12),
                 PrimaryButton(
                   label: 'Gönder',
-                  onTap: () {
-                    _send();
-                  },
+                  onTap: _loadingStudents ? null : _send,
                 ),
               ]),
             ),
