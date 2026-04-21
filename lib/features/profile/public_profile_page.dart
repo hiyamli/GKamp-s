@@ -31,6 +31,45 @@ class PublicProfilePage extends StatelessWidget {
     };
   }
 
+  Future<void> _showAvatarPreview(BuildContext context, String imageUrl) async {
+    await showDialog<void>(
+      context: context,
+      barrierColor: Colors.black.withValues(alpha: 0.88),
+      builder: (context) => Dialog(
+        backgroundColor: Colors.transparent,
+        insetPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 32),
+        child: Stack(
+          children: [
+            Positioned.fill(
+              child: InteractiveViewer(
+                minScale: 1,
+                maxScale: 4,
+                child: Image.network(
+                  imageUrl,
+                  fit: BoxFit.contain,
+                  errorBuilder: (context, error, stackTrace) => const Center(
+                    child: Text(
+                      'Fotoğraf yüklenemedi',
+                      style: TextStyle(color: Colors.white),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+            Positioned(
+              right: 10,
+              top: 10,
+              child: IconButton(
+                onPressed: () => Navigator.of(context).pop(),
+                icon: const Icon(Icons.close_rounded, color: Colors.white),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     return CampusScaffold(
@@ -52,12 +91,39 @@ class PublicProfilePage extends StatelessWidget {
                 GlassCard(
                   child: Column(
                     children: [
-                      Container(
-                        width: 84,
-                        height: 84,
-                        decoration: BoxDecoration(
-                          shape: BoxShape.circle,
-                          gradient: LinearGradient(colors: _avatarColors()),
+                      GestureDetector(
+                        onTap:
+                            (profile.avatarPath != null &&
+                                profile.avatarPath!.isNotEmpty)
+                            ? () => _showAvatarPreview(
+                                context,
+                                profile.avatarPath!,
+                              )
+                            : null,
+                        child: Container(
+                          width: 84,
+                          height: 84,
+                          decoration: BoxDecoration(
+                            shape: BoxShape.circle,
+                            gradient: LinearGradient(colors: _avatarColors()),
+                            image:
+                                (profile.avatarPath != null &&
+                                    profile.avatarPath!.isNotEmpty)
+                                ? DecorationImage(
+                                    image: NetworkImage(profile.avatarPath!),
+                                    fit: BoxFit.cover,
+                                  )
+                                : null,
+                          ),
+                          child:
+                              (profile.avatarPath == null ||
+                                  profile.avatarPath!.isEmpty)
+                              ? const Icon(
+                                  Icons.person_rounded,
+                                  color: Colors.white,
+                                  size: 36,
+                                )
+                              : null,
                         ),
                       ),
                       const SizedBox(height: 16),

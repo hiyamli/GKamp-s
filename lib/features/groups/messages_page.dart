@@ -35,7 +35,7 @@ class _MessagesPageState extends State<MessagesPage> {
   @override
   void initState() {
     super.initState();
-    _ensurePreviewsLoaded();
+    _ensurePreviewsLoaded(force: true);
     unawaited(_bindRealtime());
   }
 
@@ -104,7 +104,10 @@ class _MessagesPageState extends State<MessagesPage> {
       }),
       Future<void>(() async {
         try {
-          await SupabaseService.loadConversationForGroup(group.name);
+          await SupabaseService.loadConversationForGroup(
+            group.name,
+            force: true,
+          );
         } catch (_) {
           // Ignore preload errors.
         }
@@ -190,13 +193,19 @@ class _MessagesPageState extends State<MessagesPage> {
 
     final messenger = ScaffoldMessenger.of(context);
     messenger.hideCurrentSnackBar();
+    late final Timer autoHideTimer;
+    final snackWidth = (MediaQuery.sizeOf(context).width * 0.52)
+        .clamp(220.0, 340.0)
+        .toDouble();
     final controller = messenger.showSnackBar(
       SnackBar(
+        width: snackWidth,
         content: const Text('Sohbet silindi.'),
-        duration: const Duration(seconds: 4),
+        duration: const Duration(seconds: 5),
         action: SnackBarAction(
           label: 'Geri Al',
           onPressed: () {
+            autoHideTimer.cancel();
             final snapshot = _pendingSnapshot;
             _pendingSnapshot = null;
             if (snapshot != null && mounted) {
@@ -208,8 +217,13 @@ class _MessagesPageState extends State<MessagesPage> {
       ),
     );
 
+    autoHideTimer = Timer(const Duration(seconds: 5), () {
+      messenger.hideCurrentSnackBar();
+    });
+
     unawaited(
       controller.closed.then((reason) async {
+        autoHideTimer.cancel();
         if (reason == SnackBarClosedReason.action) return;
         final snapshot = _pendingSnapshot;
         _pendingSnapshot = null;
@@ -315,7 +329,7 @@ class _MessagesPageState extends State<MessagesPage> {
         ),
         Positioned(
           right: 0,
-          bottom: 74,
+          bottom: 18,
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.end,
             children: [
@@ -463,19 +477,20 @@ class _GroupCard extends StatelessWidget {
           ).format(context);
 
     return Padding(
-      padding: const EdgeInsets.only(bottom: 10),
+      padding: const EdgeInsets.only(bottom: 8),
       child: GlassCard(
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
         child: InkWell(
           onTap: onTap,
           onLongPress: onLongPress,
           child: Row(
             children: [
               Container(
-                width: 48,
-                height: 48,
+                width: 44,
+                height: 44,
                 decoration: BoxDecoration(
                   gradient: LinearGradient(colors: _avatarColors()),
-                  borderRadius: BorderRadius.circular(15),
+                  shape: BoxShape.circle,
                   image:
                       (group.avatarPath != null && group.avatarPath!.isNotEmpty)
                       ? DecorationImage(
@@ -490,10 +505,11 @@ class _GroupCard extends StatelessWidget {
                             ? CupertinoIcons.person_fill
                             : CupertinoIcons.person_3_fill,
                         color: Colors.white,
+                        size: 19,
                       )
                     : null,
               ),
-              const SizedBox(width: 14),
+              const SizedBox(width: 12),
               Expanded(
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
@@ -503,12 +519,12 @@ class _GroupCard extends StatelessWidget {
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                       style: Theme.of(context).textTheme.titleMedium?.copyWith(
-                        fontSize: 15.5,
+                        fontSize: 15,
                         fontWeight: FontWeight.w600,
                         height: 1.1,
                       ),
                     ),
-                    const SizedBox(height: 3),
+                    const SizedBox(height: 2),
                     Text(
                       group.isReadOnly
                           ? (group.readOnlyReason ?? 'Bu gruptan ayrıldın')
@@ -516,7 +532,7 @@ class _GroupCard extends StatelessWidget {
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                       style: Theme.of(context).textTheme.bodyMedium?.copyWith(
-                        fontSize: 13.5,
+                        fontSize: 12.8,
                         height: 1.15,
                       ),
                     ),

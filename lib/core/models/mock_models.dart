@@ -419,6 +419,8 @@ class ChatMessage {
   const ChatMessage({
     this.id,
     this.localTempId,
+    this.senderProfileId,
+    this.senderAvatarPath,
     required this.sender,
     required this.message,
     required this.time,
@@ -432,6 +434,8 @@ class ChatMessage {
 
   final String? id;
   final String? localTempId;
+  final String? senderProfileId;
+  final String? senderAvatarPath;
   final String sender;
   final String message;
   final String time;
@@ -445,6 +449,8 @@ class ChatMessage {
   ChatMessage copyWith({
     String? id,
     String? localTempId,
+    String? senderProfileId,
+    String? senderAvatarPath,
     String? sender,
     String? message,
     String? time,
@@ -458,6 +464,8 @@ class ChatMessage {
     return ChatMessage(
       id: id ?? this.id,
       localTempId: localTempId ?? this.localTempId,
+      senderProfileId: senderProfileId ?? this.senderProfileId,
+      senderAvatarPath: senderAvatarPath ?? this.senderAvatarPath,
       sender: sender ?? this.sender,
       message: message ?? this.message,
       time: time ?? this.time,
@@ -474,6 +482,8 @@ class ChatMessage {
     return ChatMessage(
       id: json['id'] as String?,
       localTempId: json['localTempId'] as String?,
+      senderProfileId: json['senderProfileId'] as String?,
+      senderAvatarPath: json['senderAvatarPath'] as String?,
       sender: json['sender'] as String,
       message: json['message'] as String,
       time: json['time'] as String,
@@ -490,6 +500,8 @@ class ChatMessage {
     return {
       'id': id,
       'localTempId': localTempId,
+      'senderProfileId': senderProfileId,
+      'senderAvatarPath': senderAvatarPath,
       'sender': sender,
       'message': message,
       'time': time,
@@ -505,24 +517,40 @@ class ChatMessage {
 
 class StudentOption {
   const StudentOption({
+    this.profileId,
     required this.name,
     required this.number,
     required this.role,
+    this.avatarPath,
+    this.membershipRole,
   });
 
+  final String? profileId;
   final String name;
   final String number;
   final String role;
+  final String? avatarPath;
+  final String? membershipRole;
 
   factory StudentOption.fromJson(Map<String, dynamic> json) {
     return StudentOption(
+      profileId: json['profileId'] as String?,
       name: json['name'] as String,
       number: json['number'] as String,
       role: json['role'] as String,
+      avatarPath: json['avatarPath'] as String?,
+      membershipRole: json['membershipRole'] as String?,
     );
   }
 
   Map<String, dynamic> toJson() {
-    return {'name': name, 'number': number, 'role': role};
+    return {
+      'profileId': profileId,
+      'name': name,
+      'number': number,
+      'role': role,
+      'avatarPath': avatarPath,
+      'membershipRole': membershipRole,
+    };
   }
 }

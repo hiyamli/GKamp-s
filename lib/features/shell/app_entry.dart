@@ -26,10 +26,12 @@ class _KampusAppState extends State<KampusApp> {
   }
 
   Future<void> _checkAuth() async {
-    final session = SupabaseService.client.auth.currentSession;
+    final activeClient = SupabaseService.maybeClient;
+    final session = activeClient?.auth.currentSession;
     if (session != null) {
       SupabaseService.resetAppSessionData();
       await SupabaseService.loadInitialUserDataToAppState();
+      await SupabaseService.ensureConversationRealtime();
       unawaited(
         SupabaseService.warmDeferredUserDataInBackground().then((_) {
           if (!mounted) return;
@@ -45,13 +47,17 @@ class _KampusAppState extends State<KampusApp> {
   }
 
   void _listenAuth() {
-    _authSubscription = SupabaseService.client.auth.onAuthStateChange.listen((
+    final activeClient = SupabaseService.maybeClient;
+    if (activeClient == null) return;
+
+    _authSubscription = activeClient.auth.onAuthStateChange.listen((
       data,
     ) async {
       final session = data.session;
       if (session != null) {
         SupabaseService.resetAppSessionData();
         await SupabaseService.loadInitialUserDataToAppState();
+        await SupabaseService.ensureConversationRealtime();
         unawaited(
           SupabaseService.warmDeferredUserDataInBackground().then((_) {
             if (!mounted) return;
@@ -94,7 +100,7 @@ class _KampusAppState extends State<KampusApp> {
               themeMode: themeMode,
               onThemeChanged: (mode) => setState(() => themeMode = mode),
               onLogout: () async {
-                await SupabaseService.client.auth.signOut();
+                await SupabaseService.maybeClient?.auth.signOut();
               },
             )
           : const LoginPage(),

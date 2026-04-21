@@ -36,6 +36,7 @@ class _ChatPageState extends State<ChatPage> {
   String? pendingAttachment;
   int? pendingAttachmentBytes;
   bool _showJumpToBottom = false;
+  bool? _lastOutgoingReadByPeer;
 
   GroupItem get _currentGroup {
     for (final group in appRepository.groups) {
@@ -52,17 +53,7 @@ class _ChatPageState extends State<ChatPage> {
     _reloadMessagesFromRepository();
     scrollController.addListener(_onScroll);
     unawaited(_bindRealtime());
-    final needsImmediateRefresh =
-        messages.isEmpty ||
-        !SupabaseService.isConversationCacheFresh(widget.group.name);
-    if (needsImmediateRefresh) {
-      unawaited(_refreshFromDatabase());
-    } else {
-      Future<void>.delayed(const Duration(milliseconds: 500), () {
-        if (!mounted) return;
-        unawaited(_refreshFromDatabase(keepScrollPosition: true));
-      });
-    }
+    unawaited(_refreshFromDatabase(force: true));
     WidgetsBinding.instance.addPostFrameCallback((_) => _scrollToBottom());
   }
 
@@ -85,17 +76,58 @@ class _ChatPageState extends State<ChatPage> {
       widget.group.name,
       force: force,
     );
+    final readByPeer = widget.group.isDirect
+        ? await SupabaseService.isDirectConversationReadByPeer(
+            widget.group.name,
+          )
+        : null;
     if (!mounted) return;
-    setState(_reloadMessagesFromRepository);
+    setState(() {
+      _reloadMessagesFromRepository();
+      _lastOutgoingReadByPeer = readByPeer;
+    });
     if (!keepScrollPosition || wasNearBottom) {
       WidgetsBinding.instance.addPostFrameCallback((_) => _scrollToBottom());
     }
   }
 
   void _reloadMessagesFromRepository() {
-    messages = List.of(
+    final source = List<ChatMessage>.of(
       appRepository.conversationMessages[widget.group.name] ?? <ChatMessage>[],
     );
+    messages = _deduplicateMessages(source);
+  }
+
+  List<ChatMessage> _deduplicateMessages(List<ChatMessage> source) {
+    final seenIds = <String>{};
+    final seenFallbackKeys = <String>{};
+    final output = <ChatMessage>[];
+
+    for (final message in source) {
+      final id = (message.id ?? '').trim();
+      if (id.isNotEmpty) {
+        if (!seenIds.add(id)) continue;
+        output.add(message);
+        continue;
+      }
+
+      final fallbackKey = [
+        message.senderProfileId ?? '',
+        message.senderAvatarPath ?? '',
+        message.sender,
+        message.message,
+        message.replyTo ?? '',
+        message.attachment ?? '',
+        message.isMe ? '1' : '0',
+        message.isSystem ? '1' : '0',
+        message.createdAt?.toIso8601String() ?? message.time,
+      ].join('|');
+
+      if (!seenFallbackKeys.add(fallbackKey)) continue;
+      output.add(message);
+    }
+
+    return output;
   }
 
   @override
@@ -140,6 +172,7 @@ class _ChatPageState extends State<ChatPage> {
       role: option?.role ?? 'Öğrenci',
       courseCount: appRepository.student.courseCount,
       notificationsEnabled: true,
+      avatarPath: _currentGroup.avatarPath,
     );
   }
 
@@ -218,10 +251,31 @@ class _ChatPageState extends State<ChatPage> {
     }
 
     if (widget.group.isDirect) {
+      var profile = _directProfile;
+      final members =
+          appRepository.groupMembers[widget.group.name] ??
+          const <StudentOption>[];
+      final peer = members
+          .where((member) => member.number != appRepository.student.number)
+          .firstOrNull;
+      final peerProfileId = (peer?.profileId ?? '').trim();
+      if (peerProfileId.isNotEmpty) {
+        try {
+          final fresh = await SupabaseService.fetchProfileById(peerProfileId);
+          if (fresh != null) {
+            profile = fresh;
+          }
+        } catch (_) {
+          // Keep local fallback profile.
+        }
+      }
+
+      if (!mounted) return;
+
       await Navigator.of(context).push(
         MaterialPageRoute(
           builder: (_) => PublicProfilePage(
-            profile: _directProfile,
+            profile: profile,
             avatarIndex: 0,
             compactDirect: true,
             commonCourses: const ['Mobil Programlama', 'UI Design Studio'],
@@ -268,6 +322,8 @@ class _ChatPageState extends State<ChatPage> {
     final localTempId = DateTime.now().microsecondsSinceEpoch.toString();
     final optimistic = ChatMessage(
       localTempId: localTempId,
+      senderProfileId: SupabaseService.currentUserId,
+      senderAvatarPath: appRepository.student.avatarPath,
       sender: appRepository.student.name,
       message: text,
       time: TimeOfDay.now().format(context),
@@ -284,6 +340,9 @@ class _ChatPageState extends State<ChatPage> {
       replyTo = null;
       pendingAttachment = null;
       pendingAttachmentBytes = null;
+      if (widget.group.isDirect) {
+        _lastOutgoingReadByPeer = false;
+      }
     });
     WidgetsBinding.instance.addPostFrameCallback((_) => _scrollToBottom());
 
@@ -325,6 +384,9 @@ class _ChatPageState extends State<ChatPage> {
 
     setState(() {
       messages[index] = failed.copyWith(sendStatus: ChatSendStatus.sending);
+      if (widget.group.isDirect) {
+        _lastOutgoingReadByPeer = false;
+      }
     });
 
     try {
@@ -547,6 +609,144 @@ class _ChatPageState extends State<ChatPage> {
     return '${date.day.toString().padLeft(2, '0')}.${date.month.toString().padLeft(2, '0')}.${date.year}';
   }
 
+  ChatMessage? _timelineMessageAt(
+    List<_ChatTimelineEntry> timeline,
+    int index,
+  ) {
+    if (index < 0 || index >= timeline.length) return null;
+    final entry = timeline[index];
+    if (entry.type != _ChatTimelineType.message) return null;
+    return entry.message;
+  }
+
+  ChatMessage? _previousTimelineMessage(
+    List<_ChatTimelineEntry> timeline,
+    int index,
+  ) {
+    if (index <= 0) return null;
+    return _timelineMessageAt(timeline, index - 1);
+  }
+
+  ChatMessage? _nextTimelineMessage(
+    List<_ChatTimelineEntry> timeline,
+    int index,
+  ) {
+    if (index + 1 >= timeline.length) return null;
+    return _timelineMessageAt(timeline, index + 1);
+  }
+
+  bool _sameSender(ChatMessage a, ChatMessage b) {
+    final aId = (a.senderProfileId ?? '').trim();
+    final bId = (b.senderProfileId ?? '').trim();
+    if (aId.isNotEmpty && bId.isNotEmpty) {
+      return aId == bId;
+    }
+    return a.sender == b.sender && a.isMe == b.isMe;
+  }
+
+  bool _isLastOwnMessageInTimeline(
+    List<_ChatTimelineEntry> timeline,
+    int index,
+    ChatMessage message,
+  ) {
+    if (!message.isMe || message.isSystem) return false;
+    for (var i = index + 1; i < timeline.length; i++) {
+      final candidate = _timelineMessageAt(timeline, i);
+      if (candidate == null || candidate.isSystem) continue;
+      if (candidate.isMe) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  int _avatarIndexForName(String seed) {
+    return seed.hashCode.abs() % 4;
+  }
+
+  Future<void> _openSenderProfile(ChatMessage message) async {
+    if (message.isSystem) return;
+
+    StudentProfile profile;
+    final senderId = (message.senderProfileId ?? '').trim();
+    if (senderId.isNotEmpty) {
+      try {
+        final fresh = await SupabaseService.fetchProfileById(senderId);
+        if (fresh != null) {
+          profile = fresh;
+        } else {
+          profile = StudentProfile(
+            name: message.sender,
+            number: '-',
+            department: appRepository.student.department,
+            grade: '-',
+            gpa: '-',
+            bio: '${message.sender} profili',
+            role: 'Öğrenci',
+            courseCount: appRepository.student.courseCount,
+            notificationsEnabled: true,
+            avatarPath: message.senderAvatarPath,
+          );
+        }
+      } catch (_) {
+        profile = StudentProfile(
+          name: message.sender,
+          number: '-',
+          department: appRepository.student.department,
+          grade: '-',
+          gpa: '-',
+          bio: '${message.sender} profili',
+          role: 'Öğrenci',
+          courseCount: appRepository.student.courseCount,
+          notificationsEnabled: true,
+          avatarPath: message.senderAvatarPath,
+        );
+      }
+    } else {
+      final known = appRepository.students
+          .where((student) => student.name == message.sender)
+          .firstOrNull;
+      if (known != null) {
+        profile = StudentProfile(
+          name: known.name,
+          number: known.number,
+          department: appRepository.student.department,
+          grade: appRepository.student.grade,
+          gpa: appRepository.student.gpa,
+          bio: '${known.name} profili',
+          role: known.role,
+          courseCount: appRepository.student.courseCount,
+          notificationsEnabled: true,
+          avatarPath: known.avatarPath ?? message.senderAvatarPath,
+        );
+      } else {
+        profile = StudentProfile(
+          name: message.sender,
+          number: '-',
+          department: appRepository.student.department,
+          grade: '-',
+          gpa: '-',
+          bio: '${message.sender} profili',
+          role: 'Öğrenci',
+          courseCount: appRepository.student.courseCount,
+          notificationsEnabled: true,
+          avatarPath: message.senderAvatarPath,
+        );
+      }
+    }
+
+    if (!mounted) return;
+    await Navigator.of(context).push(
+      MaterialPageRoute(
+        builder: (_) => PublicProfilePage(
+          profile: profile,
+          avatarIndex: _avatarIndexForName(profile.name),
+          compactDirect: false,
+        ),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final timeline = _timelineEntries();
@@ -642,10 +842,43 @@ class _ChatPageState extends State<ChatPage> {
                       return _UnreadDivider(label: entry.label!);
                     }
                     final message = entry.message!;
+                    final previousMessage = _previousTimelineMessage(
+                      timeline,
+                      index,
+                    );
+                    final nextMessage = _nextTimelineMessage(timeline, index);
+                    final isIncoming = !message.isMe;
+                    final shouldGroupSenderMeta =
+                        !widget.group.isDirect &&
+                        isIncoming &&
+                        !message.isSystem;
+                    final sameAsPrevious =
+                        previousMessage != null &&
+                        !previousMessage.isSystem &&
+                        _sameSender(previousMessage, message);
+                    final sameAsNext =
+                        nextMessage != null &&
+                        !nextMessage.isSystem &&
+                        _sameSender(nextMessage, message);
+                    final showSenderName =
+                        shouldGroupSenderMeta && !sameAsPrevious;
+                    final showSenderAvatar =
+                        shouldGroupSenderMeta && !sameAsNext;
+                    final showReadByPeer =
+                        widget.group.isDirect &&
+                        _isLastOwnMessageInTimeline(timeline, index, message) &&
+                        (_lastOutgoingReadByPeer ?? false);
+
                     if (message.isSystem) {
                       return Padding(
                         padding: const EdgeInsets.only(bottom: 8),
-                        child: _MessageBubble(message: message),
+                        child: _MessageBubble(
+                          message: message,
+                          showSenderName: false,
+                          showSenderAvatar: false,
+                          reserveAvatarSpace: false,
+                          isReadByPeer: false,
+                        ),
                       );
                     }
                     return GestureDetector(
@@ -653,7 +886,16 @@ class _ChatPageState extends State<ChatPage> {
                           _showMessageActions(details, message),
                       child: Padding(
                         padding: const EdgeInsets.only(bottom: 8),
-                        child: _MessageBubble(message: message),
+                        child: _MessageBubble(
+                          message: message,
+                          showSenderName: showSenderName,
+                          showSenderAvatar: showSenderAvatar,
+                          reserveAvatarSpace:
+                              shouldGroupSenderMeta && !showSenderAvatar,
+                          isReadByPeer: showReadByPeer,
+                          onSenderTap: () =>
+                              unawaited(_openSenderProfile(message)),
+                        ),
                       ),
                     );
                   },
@@ -942,9 +1184,21 @@ class _UnreadDivider extends StatelessWidget {
 }
 
 class _MessageBubble extends StatelessWidget {
-  const _MessageBubble({required this.message});
+  const _MessageBubble({
+    required this.message,
+    required this.showSenderName,
+    required this.showSenderAvatar,
+    required this.reserveAvatarSpace,
+    required this.isReadByPeer,
+    this.onSenderTap,
+  });
 
   final ChatMessage message;
+  final bool showSenderName;
+  final bool showSenderAvatar;
+  final bool reserveAvatarSpace;
+  final bool isReadByPeer;
+  final VoidCallback? onSenderTap;
 
   @override
   Widget build(BuildContext context) {
@@ -974,14 +1228,18 @@ class _MessageBubble extends StatelessWidget {
     return Column(
       crossAxisAlignment: alignment,
       children: [
-        if (!message.isMe)
+        if (showSenderName)
           Padding(
             padding: const EdgeInsets.only(bottom: 6, left: 8),
-            child: Text(
-              message.sender,
-              style: Theme.of(
-                context,
-              ).textTheme.bodySmall?.copyWith(fontSize: 11.5),
+            child: GestureDetector(
+              onTap: onSenderTap,
+              behavior: HitTestBehavior.opaque,
+              child: Text(
+                message.sender,
+                style: Theme.of(
+                  context,
+                ).textTheme.bodySmall?.copyWith(fontSize: 11.5),
+              ),
             ),
           ),
         Row(
@@ -990,18 +1248,40 @@ class _MessageBubble extends StatelessWidget {
               : MainAxisAlignment.start,
           crossAxisAlignment: CrossAxisAlignment.end,
           children: [
-            if (!message.isMe)
-              Container(
-                width: 30,
-                height: 30,
-                margin: const EdgeInsets.only(right: 8),
-                decoration: const BoxDecoration(
-                  shape: BoxShape.circle,
-                  gradient: LinearGradient(
-                    colors: [AppColors.ink, AppColors.teal],
+            if (showSenderAvatar)
+              GestureDetector(
+                onTap: onSenderTap,
+                child: Container(
+                  width: 30,
+                  height: 30,
+                  margin: const EdgeInsets.only(right: 8),
+                  decoration: BoxDecoration(
+                    shape: BoxShape.circle,
+                    gradient: const LinearGradient(
+                      colors: [AppColors.ink, AppColors.teal],
+                    ),
+                    image:
+                        (message.senderAvatarPath != null &&
+                            message.senderAvatarPath!.isNotEmpty)
+                        ? DecorationImage(
+                            image: NetworkImage(message.senderAvatarPath!),
+                            fit: BoxFit.cover,
+                          )
+                        : null,
                   ),
+                  child:
+                      (message.senderAvatarPath == null ||
+                          message.senderAvatarPath!.isEmpty)
+                      ? const Icon(
+                          CupertinoIcons.person_fill,
+                          color: Colors.white,
+                          size: 16,
+                        )
+                      : null,
                 ),
               ),
+            if (!showSenderAvatar && reserveAvatarSpace)
+              const SizedBox(width: 38),
             Flexible(
               child: ConstrainedBox(
                 constraints: BoxConstraints(
@@ -1105,11 +1385,16 @@ class _MessageBubble extends StatelessWidget {
                           if (message.isMe) ...[
                             const SizedBox(width: 4),
                             Icon(
-                              _sendStatusIcon(message.sendStatus),
+                              _sendStatusIcon(
+                                message.sendStatus,
+                                isReadByPeer: isReadByPeer,
+                              ),
                               size: 12,
                               color: message.sendStatus == ChatSendStatus.failed
                                   ? AppColors.coral
-                                  : Colors.white70,
+                                  : (isReadByPeer
+                                        ? Colors.white
+                                        : Colors.white70),
                             ),
                           ],
                         ],
@@ -1137,10 +1422,11 @@ class _MessageBubble extends StatelessWidget {
   }
 }
 
-IconData _sendStatusIcon(ChatSendStatus status) {
+IconData _sendStatusIcon(ChatSendStatus status, {required bool isReadByPeer}) {
   return switch (status) {
     ChatSendStatus.sending => CupertinoIcons.clock,
-    ChatSendStatus.sent => CupertinoIcons.check_mark,
+    ChatSendStatus.sent =>
+      isReadByPeer ? Icons.done_all_rounded : Icons.done_rounded,
     ChatSendStatus.failed => CupertinoIcons.exclamationmark_circle,
   };
 }

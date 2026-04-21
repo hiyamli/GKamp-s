@@ -30,10 +30,12 @@ class MainShell extends StatefulWidget {
   State<MainShell> createState() => _MainShellState();
 }
 
-class _MainShellState extends State<MainShell> {
+class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
   final PageController _pageController = PageController();
   final Set<int> _visitedTabs = <int>{0};
   final Map<int, Future<void>> _tabLoads = <int, Future<void>>{};
+  StreamSubscription<String>? _conversationEventsSubscription;
+  Timer? _conversationEventsDebounce;
   int index = 0;
   int dmBadge = 0;
   int assignmentBadge = 0;
@@ -43,11 +45,49 @@ class _MainShellState extends State<MainShell> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _refreshAllBadges();
     unawaited(_ensureDataForTab(0));
+    unawaited(_bindConversationEvents());
     WidgetsBinding.instance.addPostFrameCallback((_) {
       unawaited(_prewarmSecondaryTabs());
     });
+  }
+
+  Future<void> _bindConversationEvents() async {
+    await SupabaseService.ensureConversationRealtime();
+    _conversationEventsSubscription?.cancel();
+    _conversationEventsSubscription = SupabaseService.conversationEvents.listen(
+      (_) {
+        _conversationEventsDebounce?.cancel();
+        _conversationEventsDebounce = Timer(
+          const Duration(milliseconds: 320),
+          () async {
+            await SupabaseService.loadAllConversationPreviews(force: true);
+            if (!mounted) return;
+            setState(() {
+              _refreshDmBadge();
+            });
+          },
+        );
+      },
+    );
+  }
+
+  Future<void> _resyncChatRealtimeState() async {
+    await SupabaseService.ensureConversationRealtime();
+    await SupabaseService.loadAllConversationPreviews(force: true);
+    if (!mounted) return;
+    setState(() {
+      _refreshDmBadge();
+    });
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      unawaited(_resyncChatRealtimeState());
+    }
   }
 
   Future<void> _ensureDataForTab(int tabIndex, {bool force = false}) async {
@@ -103,7 +143,6 @@ class _MainShellState extends State<MainShell> {
   }
 
   void _applyBadgeRules(int value) {
-    if (value == 1) dmBadge = 0;
     if (value == 3) assignmentBadge = 0;
     if (value == 4) announcementBadge = 0;
   }
@@ -174,6 +213,9 @@ class _MainShellState extends State<MainShell> {
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _conversationEventsDebounce?.cancel();
+    _conversationEventsSubscription?.cancel();
     _pageController.dispose();
     super.dispose();
   }

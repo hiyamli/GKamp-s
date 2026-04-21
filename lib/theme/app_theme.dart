@@ -104,6 +104,20 @@ class AppTheme {
         ),
         hintStyle: base.textTheme.bodyMedium,
       ),
+      snackBarTheme: SnackBarThemeData(
+        behavior: SnackBarBehavior.floating,
+        backgroundColor: isDark
+            ? const Color(0xEE0B243F)
+            : const Color(0xEE132E52),
+        contentTextStyle: base.textTheme.titleMedium?.copyWith(
+          color: Colors.white,
+          fontWeight: FontWeight.w600,
+        ),
+        actionTextColor: Colors.white,
+        shape: RoundedRectangleBorder(borderRadius: AppRadius.card30),
+        elevation: 0,
+        insetPadding: const EdgeInsets.fromLTRB(14, 0, 14, 10),
+      ),
     );
   }
 }
