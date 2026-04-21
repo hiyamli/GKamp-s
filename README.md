@@ -9,3 +9,4 @@ Bu surum su an frontend odakli olarak ilerlemekte, backend entegrasyonu ise ayri
 ## Kisa Not
 
 Bu repo, projenin aktif gelistirme surumudur. Arayuz ve akislarda zaman zaman guncellemeler yapilabilir.
+  .
