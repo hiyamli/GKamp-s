@@ -1,7 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
-import 'dart:typed_data';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter_dotenv/flutter_dotenv.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 
@@ -49,6 +49,9 @@ class SupabaseService {
   static bool _tableNamesResolved = false;
   static RealtimeChannel? _conversationChannel;
   static bool _conversationChannelConnecting = false;
+  static bool _conversationChannelSubscribed = false;
+  static DateTime? _conversationChannelCreatedAt;
+  static DateTime? _lastConversationRealtimeEventAt;
   static Timer? _conversationReconnectTimer;
   static int _conversationReconnectAttempts = 0;
   static final StreamController<String> _conversationEventsController =
@@ -106,6 +109,15 @@ class SupabaseService {
   static Stream<RealtimeTableEvent> get realtimeTableEvents =>
       _realtimeTableEvents.stream;
 
+  static String get messagesTableName => _tblMessages;
+  static String get unreadCountsTableName => _tblUnreadCounts;
+  static String get groupsTableName => _tblGroups;
+  static String get groupMembersTableName => _tblGroupMembers;
+  static String get assignmentsTableName => _tblAssignments;
+  static String get announcementsTableName => _tblAnnouncements;
+  static DateTime? get lastConversationRealtimeEventAt =>
+      _lastConversationRealtimeEventAt;
+
   static bool get isAuthenticated => maybeClient?.auth.currentUser != null;
 
   static String? get currentUserId => maybeClient?.auth.currentUser?.id;
@@ -117,6 +129,9 @@ class SupabaseService {
       _conversationChannel = null;
     }
     _conversationChannelConnecting = false;
+    _conversationChannelSubscribed = false;
+    _conversationChannelCreatedAt = null;
+    _lastConversationRealtimeEventAt = null;
     _conversationReconnectAttempts = 0;
     _conversationReconnectTimer?.cancel();
     _conversationReconnectTimer = null;
@@ -395,16 +410,28 @@ class SupabaseService {
     final existing = _conversationChannel;
     if (existing != null) {
       final channels = client.getChannels();
-      if (channels.contains(existing)) {
+      final createdAt = _conversationChannelCreatedAt;
+      final creatingWindowActive =
+          createdAt != null && DateTime.now().difference(createdAt).inSeconds < 5;
+      if (channels.contains(existing) &&
+          (_conversationChannelSubscribed || creatingWindowActive)) {
         return;
       }
+      try {
+        await client.removeChannel(existing);
+      } catch (_) {
+        // Ignore stale channel cleanup errors.
+      }
       _conversationChannel = null;
+      _conversationChannelSubscribed = false;
     }
 
     final uid = currentUserId ?? 'anon';
     _conversationChannelConnecting = true;
     try {
       final channel = client.channel('dm-events-$uid');
+      _conversationChannelSubscribed = false;
+      _conversationChannelCreatedAt = DateTime.now();
       channel
           .onPostgresChanges(
             event: PostgresChangeEvent.all,
@@ -442,6 +469,13 @@ class SupabaseService {
           .onPostgresChanges(
             event: PostgresChangeEvent.all,
             schema: 'public',
+            table: _tblAssignments,
+            callback: (payload) =>
+                _emitEventFromPayload(payload, _tblAssignments),
+          )
+          .onPostgresChanges(
+            event: PostgresChangeEvent.all,
+            schema: 'public',
             table: _tblMenuItems,
             callback: (payload) => _emitEventFromPayload(payload, _tblMenuItems),
           )
@@ -461,15 +495,27 @@ class SupabaseService {
   }) {
     final statusName = status.toString().split('.').last;
     if (statusName == 'subscribed') {
+      _conversationChannelSubscribed = true;
       _conversationReconnectAttempts = 0;
       _conversationReconnectTimer?.cancel();
       _conversationReconnectTimer = null;
+      _conversationChannelCreatedAt = DateTime.now();
+      _conversationEventsController.add('*');
       return;
     }
 
     if (statusName == 'closed' ||
         statusName == 'timedOut' ||
         statusName == 'channelError') {
+      _conversationChannelSubscribed = false;
+      _conversationChannelCreatedAt = null;
+      if (kDebugMode && statusName == 'channelError') {
+        debugPrint(
+          '[Realtime] channelError: $error. '
+          'Supabase publication setup gerekebilir '
+          '(chat_realtime_unread_setup.sql: messages, unread_conversation_counts, groups, group_members).',
+        );
+      }
       _scheduleConversationRealtimeReconnect();
     }
   }
@@ -491,6 +537,8 @@ class SupabaseService {
 
     final previous = _conversationChannel;
     _conversationChannel = null;
+    _conversationChannelSubscribed = false;
+    _conversationChannelCreatedAt = null;
     if (previous != null) {
       try {
         await client.removeChannel(previous);
@@ -528,8 +576,11 @@ class SupabaseService {
         },
       ),
     );
+    _lastConversationRealtimeEventAt = DateTime.now();
 
-    if (table == _tblAnnouncements || table == _tblMenuItems) {
+    if (table == _tblAnnouncements ||
+        table == _tblAssignments ||
+        table == _tblMenuItems) {
       return;
     }
 
@@ -574,6 +625,12 @@ class SupabaseService {
     if (!isAuthenticated) return;
     await _ensureTableNamesResolved();
     await ensureMessagesDataLoaded(force: force);
+  }
+
+  static Future<String?> resolveConversationGroupId(String groupName) async {
+    if (!isAuthenticated) return null;
+    await _ensureTableNamesResolved();
+    return _groupIdByName[groupName] ?? await _resolveGroupIdByName(groupName);
   }
 
   static Future<void> loadMembersForGroup(String groupName) async {
@@ -855,6 +912,21 @@ class SupabaseService {
     removeConversationLocal(groupName);
   }
 
+  static int _conversationDeleteCutoffMs(
+    String groupName, {
+    String? groupId,
+  }) {
+    var cutoff = MockData.deletedConversationAt[groupName] ?? 0;
+    final resolvedGroupId = groupId ?? _groupIdByName[groupName];
+    if (resolvedGroupId != null) {
+      final hiddenCutoff = _hiddenConversationAtByGroupId[resolvedGroupId] ?? 0;
+      if (hiddenCutoff > cutoff) {
+        cutoff = hiddenCutoff;
+      }
+    }
+    return cutoff;
+  }
+
   static Future<void> hardDeleteConversation(GroupItem group) async {
     await _ensureTableNamesResolved();
     final groupId = group.id ?? await _resolveGroupIdByName(group.name);
@@ -1075,6 +1147,9 @@ class SupabaseService {
       return;
     }
 
+    await _loadHiddenConversationRows();
+    final cutoffMs = _conversationDeleteCutoffMs(groupName, groupId: groupId);
+
     final messageRows = await client
         .from(_tblMessages)
         .select(_messageSelectColumns())
@@ -1126,6 +1201,14 @@ class SupabaseService {
     }
 
     final messages = messageRows
+        .where((row) {
+          if (cutoffMs <= 0) return true;
+          final createdAt = DateTime.tryParse(
+            (row['created_at'] as String?) ?? '',
+          );
+          if (createdAt == null) return true;
+          return createdAt.millisecondsSinceEpoch > cutoffMs;
+        })
         .map((row) {
           final senderName =
               _profileNameById[row['sender_profile_id'] as String? ?? ''] ??
@@ -1364,7 +1447,8 @@ class SupabaseService {
     await _ensureTableNamesResolved();
     if (!isAuthenticated) return;
     final userId = currentUserId!;
-    final groupId = _groupIdByName[groupName];
+    final groupId =
+        _groupIdByName[groupName] ?? await _resolveGroupIdByName(groupName);
     if (groupId == null) return;
 
     await client.from(_tblUnreadCounts).upsert({
@@ -1374,6 +1458,7 @@ class SupabaseService {
     }, onConflict: 'profile_id,group_id');
 
     MockData.unreadConversationCounts[groupName] = 0;
+    _conversationEventsController.add(groupName);
   }
 
   static Future<bool?> isDirectConversationReadByPeer(String groupName) async {
@@ -2526,11 +2611,28 @@ class SupabaseService {
     final groupNameById = <String, String>{
       for (final entry in _groupIdByName.entries) entry.value: entry.key,
     };
+    final hiddenByGroupId = Map<String, int>.from(_hiddenConversationAtByGroupId);
+    for (final entry in MockData.deletedConversationAt.entries) {
+      final groupId = _groupIdByName[entry.key];
+      if (groupId == null) continue;
+      final existing = hiddenByGroupId[groupId] ?? 0;
+      if (entry.value > existing) {
+        hiddenByGroupId[groupId] = entry.value;
+      }
+    }
     for (final row in messageRows) {
       final groupId = row['group_id'] as String?;
       if (groupId == null) continue;
       final groupName = groupNameById[groupId] ?? '';
       if (groupName.isEmpty) continue;
+
+      final createdAt = DateTime.tryParse((row['created_at'] as String?) ?? '');
+      final cutoffMs = hiddenByGroupId[groupId] ?? 0;
+      if (cutoffMs > 0 && createdAt != null) {
+        if (createdAt.millisecondsSinceEpoch <= cutoffMs) {
+          continue;
+        }
+      }
 
       final senderName =
           senderNameById[row['sender_profile_id'] as String? ?? ''] ??
@@ -2559,7 +2661,6 @@ class SupabaseService {
           .add(message);
       lastMessageByGroup[groupName] = _conversationPreviewText(message);
 
-      final createdAt = DateTime.tryParse(row['created_at'] as String? ?? '');
       if (createdAt != null) {
         final ms = createdAt.millisecondsSinceEpoch;
         if (ms > (lastActivityByGroup[groupName] ?? 0)) {
@@ -2592,26 +2693,12 @@ class SupabaseService {
       _conversationLastFetchAt[groupName] = now;
     }
 
-    final hiddenByGroupId = Map<String, int>.from(
-      _hiddenConversationAtByGroupId,
-    );
-    for (final entry in MockData.deletedConversationAt.entries) {
-      final groupId = _groupIdByName[entry.key];
-      if (groupId == null) continue;
-      final existing = hiddenByGroupId[groupId] ?? 0;
-      if (entry.value > existing) {
-        hiddenByGroupId[groupId] = entry.value;
-      }
-    }
-
     final toHide = <String>[];
-    final revivedGroupIds = <String>{};
     hiddenByGroupId.forEach((groupId, hiddenAt) {
       final name = groupNameById[groupId];
       if (name == null || name.isEmpty) return;
       final latest = lastActivityByGroup[name] ?? 0;
       if (latest > hiddenAt) {
-        revivedGroupIds.add(groupId);
         return;
       }
       toHide.add(name);
@@ -2626,16 +2713,6 @@ class SupabaseService {
       MockData.conversationPinned.remove(name);
       MockData.conversationLastActivity.remove(name);
       MockData.conversationLastMessage.remove(name);
-    }
-
-    if (revivedGroupIds.isNotEmpty) {
-      for (final groupId in revivedGroupIds) {
-        _hiddenConversationAtByGroupId.remove(groupId);
-      }
-      MockData.deletedConversationAt.removeWhere(
-        (name, _) => revivedGroupIds.contains(_groupIdByName[name]),
-      );
-      await _removePersistedHiddenConversations(revivedGroupIds);
     }
 
     final unreadRows = await client
@@ -2653,7 +2730,7 @@ class SupabaseService {
           unreadByName[groupName] = 0;
           continue;
         }
-        if (MockData.deletedConversationAt.containsKey(groupName)) continue;
+        if (toHide.contains(groupName)) continue;
         unreadByName[groupName] = (row['unread_count'] as int?) ?? 0;
       }
     }
@@ -2697,28 +2774,7 @@ class SupabaseService {
     } catch (_) {
       // If table/policy is missing, keep in-memory fallback behavior.
       _tblHiddenConversations = null;
-    _hiddenConversationAtByGroupId.clear();
-    _tblDevicePushTokens = null;
-  }
-  }
-
-  static Future<void> _removePersistedHiddenConversations(
-    Set<String> groupIds,
-  ) async {
-    if (_tblHiddenConversations == null ||
-        currentUserId == null ||
-        groupIds.isEmpty) {
-      return;
-    }
-
-    try {
-      await client
-          .from(_tblHiddenConversations!)
-          .delete()
-          .eq('profile_id', currentUserId!)
-          .inFilter('group_id', groupIds.toList());
-    } catch (_) {
-      // Keep runtime state even if cleanup fails.
+      _hiddenConversationAtByGroupId.clear();
     }
   }
 

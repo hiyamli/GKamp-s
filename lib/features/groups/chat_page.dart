@@ -7,11 +7,14 @@ import 'package:app_settings/app_settings.dart';
 import 'package:camera/camera.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/cupertino.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:open_filex/open_filex.dart';
 import 'package:photo_manager/photo_manager.dart';
+import 'package:supabase_flutter/supabase_flutter.dart';
 
+import '../../core/data/mock_data.dart';
 import '../../core/data/repository_provider.dart';
 import '../../core/media/media_cache_service.dart';
 import '../../core/models/mock_models.dart';
@@ -34,18 +37,38 @@ class ChatPage extends StatefulWidget {
   State<ChatPage> createState() => _ChatPageState();
 }
 
-class _ChatPageState extends State<ChatPage> {
+class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
   final TextEditingController messageController = TextEditingController();
   final FocusNode _composerFocusNode = FocusNode();
   final ScrollController scrollController = ScrollController();
   late List<ChatMessage> messages;
   StreamSubscription<String>? _conversationSubscription;
+  StreamSubscription<List<Map<String, dynamic>>>?
+  _activeMessageRowsSubscription;
+  StreamSubscription<List<Map<String, dynamic>>>?
+  _activeUnreadRowsSubscription;
+  RealtimeChannel? _activeConversationRealtimeChannel;
+  String? _activeGroupId;
   String? replyTo;
   String? pendingAttachment;
   int? pendingAttachmentBytes;
   bool _showJumpToBottom = false;
   bool _showAttachmentTray = false;
   bool? _lastOutgoingReadByPeer;
+  bool _useInstantBottomScroll = true;
+  bool _bottomScrollQueued = false;
+  bool _queuedScrollAnimated = true;
+  bool _autoScrollAnimating = false;
+  bool _programmaticScrollInFlight = false;
+  bool _initialBottomPinActive = true;
+  Timer? _initialBottomPinTimer;
+  Timer? _activeConversationRealtimeReconnectTimer;
+  bool _activeConversationRealtimeConnecting = false;
+  bool _activeConversationRealtimeSubscribed = false;
+  bool _activeConversationRefreshInFlight = false;
+  bool _activeConversationRefreshQueued = false;
+  int _lastRealtimeServerCount = -1;
+  String _lastRealtimeServerTail = '';
   final Map<String, String> _messageReactions = <String, String>{};
   final Set<String> _pollVoteInFlight = <String>{};
 
@@ -78,6 +101,23 @@ class _ChatPageState extends State<ChatPage> {
     return _messageReactions[_messageReactionKey(message)];
   }
 
+  String _stablePayloadSignature(Map<String, dynamic>? payload) {
+    if (payload == null || payload.isEmpty) return '{}';
+    return _stableJson(payload);
+  }
+
+  String _stableJson(Object? value) {
+    if (value is Map) {
+      final entries = value.entries.toList()
+        ..sort((a, b) => a.key.toString().compareTo(b.key.toString()));
+      return '{${entries.map((entry) => '${jsonEncode(entry.key.toString())}:${_stableJson(entry.value)}').join(',')}}';
+    }
+    if (value is List) {
+      return '[${value.map(_stableJson).join(',')}]';
+    }
+    return jsonEncode(value);
+  }
+
   GroupItem get _currentGroup {
     for (final group in appRepository.groups) {
       if (group.name == widget.group.name) return group;
@@ -90,30 +130,451 @@ class _ChatPageState extends State<ChatPage> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     ActiveConversationService.setActive(widget.group.name);
     _reloadMessagesFromRepository();
     unawaited(_prefetchConversationAttachments());
     scrollController.addListener(_onScroll);
+    appRepository.unreadConversationCounts[widget.group.name] = 0;
+    unawaited(SupabaseService.markConversationRead(widget.group.name));
     unawaited(_bindRealtime());
     unawaited(_refreshFromDatabase(force: true));
-    WidgetsBinding.instance.addPostFrameCallback((_) => _scrollToBottom());
+    _initialBottomPinTimer = Timer(const Duration(milliseconds: 1800), () {
+      _initialBottomPinActive = false;
+    });
+    WidgetsBinding.instance.addPostFrameCallback(
+      (_) => _scrollToBottom(animated: false),
+    );
   }
 
   Future<void> _bindRealtime() async {
     await SupabaseService.ensureConversationRealtime();
+    await _bindActiveConversationRealtime();
     _conversationSubscription = SupabaseService.conversationEvents.listen((
       name,
     ) {
-      if (name != '*' && name != widget.group.name) return;
+      // Active conversation messages are handled by dedicated group_id stream.
+      // Keep global bus only as fallback for full reconnect events.
+      if (name != '*') return;
       unawaited(_refreshFromDatabase(keepScrollPosition: true, force: true));
     });
+  }
+
+  Future<void> _bindActiveConversationRealtime() async {
+    await _activeMessageRowsSubscription?.cancel();
+    await _activeUnreadRowsSubscription?.cancel();
+    _activeConversationRealtimeReconnectTimer?.cancel();
+    _activeGroupId = await SupabaseService.resolveConversationGroupId(
+      widget.group.name,
+    );
+    final groupId = _activeGroupId;
+    if (groupId == null || groupId.isEmpty) {
+      _scheduleActiveConversationRealtimeReconnect();
+      return;
+    }
+    _activeMessageRowsSubscription = SupabaseService.client
+        .from(SupabaseService.messagesTableName)
+        .stream(primaryKey: <String>['id'])
+        .eq('group_id', groupId)
+        .order('created_at')
+        .listen((rows) {
+          if (!mounted) return;
+          _applyRealtimeRows(rows);
+        });
+    _activeUnreadRowsSubscription = SupabaseService.client
+        .from(SupabaseService.unreadCountsTableName)
+        .stream(primaryKey: <String>['profile_id', 'group_id'])
+        .eq('group_id', groupId)
+        .listen((rows) {
+          if (!mounted || !widget.group.isDirect) return;
+          _applyRealtimeUnreadRows(rows);
+        });
+    unawaited(_ensureActiveConversationRealtimeChannel(groupId));
+  }
+
+  Future<void> _ensureActiveConversationRealtimeChannel(String groupId) async {
+    if (!mounted) return;
+    if (_activeConversationRealtimeConnecting) return;
+
+    final existing = _activeConversationRealtimeChannel;
+    if (existing != null) {
+      final channels = SupabaseService.client.getChannels();
+      if (channels.contains(existing) && _activeConversationRealtimeSubscribed) {
+        return;
+      }
+      try {
+        await SupabaseService.client.removeChannel(existing);
+      } catch (_) {
+        // Ignore cleanup errors.
+      }
+      _activeConversationRealtimeChannel = null;
+      _activeConversationRealtimeSubscribed = false;
+    }
+
+    _activeConversationRealtimeConnecting = true;
+    try {
+      final channel = SupabaseService.client.channel(
+        'active-chat-$groupId-${DateTime.now().millisecondsSinceEpoch}',
+      );
+      channel
+          .onPostgresChanges(
+            event: PostgresChangeEvent.all,
+            schema: 'public',
+            table: SupabaseService.messagesTableName,
+            callback: (payload) => _onActiveConversationTableEvent(
+              table: SupabaseService.messagesTableName,
+              payload: payload,
+            ),
+          )
+          .onPostgresChanges(
+            event: PostgresChangeEvent.all,
+            schema: 'public',
+            table: SupabaseService.unreadCountsTableName,
+            callback: (payload) => _onActiveConversationTableEvent(
+              table: SupabaseService.unreadCountsTableName,
+              payload: payload,
+            ),
+          )
+          .subscribe((status, [error]) {
+            _onActiveConversationRealtimeStatus(status: status, error: error);
+          });
+      _activeConversationRealtimeChannel = channel;
+    } finally {
+      _activeConversationRealtimeConnecting = false;
+    }
+  }
+
+  void _onActiveConversationTableEvent({
+    required String table,
+    required PostgresChangePayload payload,
+  }) {
+    if (!mounted) return;
+    final dynamic raw = payload.newRecord.isNotEmpty
+        ? payload.newRecord
+        : payload.oldRecord;
+    if (raw is! Map) return;
+    final record = <String, dynamic>{
+      for (final entry in raw.entries) entry.key.toString(): entry.value,
+    };
+    final groupId = (record['group_id'] as String?) ?? '';
+    if (_activeGroupId == null || groupId != _activeGroupId) {
+      return;
+    }
+
+    if (table == SupabaseService.unreadCountsTableName && widget.group.isDirect) {
+      final profileId = (record['profile_id'] as String?) ?? '';
+      final myId = SupabaseService.currentUserId;
+      if (myId != null && myId.isNotEmpty && profileId != myId) {
+        final unread = (record['unread_count'] as int?) ?? 0;
+        final readByPeer = unread <= 0;
+        if (_lastOutgoingReadByPeer != readByPeer) {
+          setState(() {
+            _lastOutgoingReadByPeer = readByPeer;
+          });
+        }
+      }
+      return;
+    }
+
+    if (table == SupabaseService.messagesTableName) {
+      if (payload.eventType == PostgresChangeEvent.insert) {
+        final senderId = (record['sender_profile_id'] as String?) ?? '';
+        final myId = SupabaseService.currentUserId ?? '';
+        if (senderId.isNotEmpty && senderId == myId) {
+          return;
+        }
+      }
+      _queueActiveConversationRefresh();
+    }
+  }
+
+  void _onActiveConversationRealtimeStatus({
+    required RealtimeSubscribeStatus status,
+    Object? error,
+  }) {
+    final statusName = status.toString().split('.').last;
+    if (statusName == 'subscribed') {
+      _activeConversationRealtimeSubscribed = true;
+      _activeConversationRealtimeReconnectTimer?.cancel();
+      _activeConversationRealtimeReconnectTimer = null;
+      _queueActiveConversationRefresh();
+      return;
+    }
+    if (statusName == 'closed' ||
+        statusName == 'timedOut' ||
+        statusName == 'channelError') {
+      _activeConversationRealtimeSubscribed = false;
+      _scheduleActiveConversationRealtimeReconnect();
+      if (statusName == 'channelError' && error != null && kDebugMode) {
+        debugPrint(
+          '[ActiveChatRealtime] channelError: $error. '
+          'chat_realtime_unread_setup.sql canlı DBde çalıştırılmalı.',
+        );
+      }
+    }
+  }
+
+  void _scheduleActiveConversationRealtimeReconnect() {
+    if (!mounted) return;
+    if (_activeConversationRealtimeReconnectTimer != null) return;
+    _activeConversationRealtimeReconnectTimer = Timer(
+      const Duration(milliseconds: 900),
+      () async {
+        _activeConversationRealtimeReconnectTimer = null;
+        final groupId = _activeGroupId;
+        if (groupId == null || groupId.isEmpty) {
+          await _bindActiveConversationRealtime();
+          return;
+        }
+        await _ensureActiveConversationRealtimeChannel(groupId);
+        _queueActiveConversationRefresh();
+      },
+    );
+  }
+
+  void _queueActiveConversationRefresh() {
+    if (_activeConversationRefreshInFlight) {
+      _activeConversationRefreshQueued = true;
+      return;
+    }
+    _activeConversationRefreshInFlight = true;
+    final shouldStickBottom = _isNearBottom() || _programmaticScrollInFlight;
+    unawaited(() async {
+      try {
+        await _refreshFromDatabase(keepScrollPosition: true, force: true);
+      } finally {
+        _activeConversationRefreshInFlight = false;
+      }
+      if (mounted && shouldStickBottom) {
+        _scheduleScrollToBottom(animated: false);
+      }
+      if (_activeConversationRefreshQueued) {
+        _activeConversationRefreshQueued = false;
+        _queueActiveConversationRefresh();
+      }
+    }());
+  }
+
+  void _applyRealtimeUnreadRows(List<Map<String, dynamic>> rows) {
+    final myId = SupabaseService.currentUserId;
+    if (myId == null || myId.isEmpty) return;
+    int? peerUnread;
+    for (final row in rows) {
+      final profileId = (row['profile_id'] as String?) ?? '';
+      if (profileId.isEmpty || profileId == myId) continue;
+      peerUnread = (row['unread_count'] as int?) ?? 0;
+      break;
+    }
+    final readByPeer = peerUnread == null ? null : peerUnread <= 0;
+    if (_lastOutgoingReadByPeer == readByPeer) return;
+    setState(() {
+      _lastOutgoingReadByPeer = readByPeer;
+    });
+  }
+
+  void _applyRealtimeRows(List<Map<String, dynamic>> rows) {
+    final serverMessages = <ChatMessage>[];
+    final cutoffMs = MockData.deletedConversationAt[widget.group.name] ?? 0;
+    for (final row in rows) {
+      final parsed = _messageFromRealtimeRecord(row);
+      if (parsed != null) {
+        if (cutoffMs > 0 && parsed.createdAt != null) {
+          if (parsed.createdAt!.millisecondsSinceEpoch <= cutoffMs) {
+            continue;
+          }
+        }
+        serverMessages.add(parsed);
+      }
+    }
+    serverMessages.sort((a, b) {
+      final aMs = a.createdAt?.millisecondsSinceEpoch ?? 0;
+      final bMs = b.createdAt?.millisecondsSinceEpoch ?? 0;
+      if (aMs != bMs) return aMs.compareTo(bMs);
+      final aId = (a.id ?? '').trim();
+      final bId = (b.id ?? '').trim();
+      return aId.compareTo(bId);
+    });
+
+    final serverCount = serverMessages.length;
+    final serverTail = serverMessages.isEmpty
+        ? ''
+        : '${serverMessages.last.id ?? ''}|${serverMessages.last.createdAt?.millisecondsSinceEpoch ?? 0}';
+    final serverChanged =
+        serverCount != _lastRealtimeServerCount || serverTail != _lastRealtimeServerTail;
+    _lastRealtimeServerCount = serverCount;
+    _lastRealtimeServerTail = serverTail;
+
+    final localPending = messages
+        .where((item) => (item.id ?? '').trim().isEmpty)
+        .where((item) => item.sendStatus != ChatSendStatus.sent)
+        .where((item) => !_isPendingDuplicateOfServer(item, serverMessages))
+        .toList();
+
+    final merged = _deduplicateMessages([...serverMessages, ...localPending]);
+    final currentSignature = messages
+        .map(
+          (item) => [
+            item.id ?? item.localTempId ?? '',
+            item.message,
+            item.messageType,
+            item.attachment ?? '',
+            item.replyTo ?? '',
+            _stablePayloadSignature(item.payload),
+            item.sendStatus.name,
+          ].join('|'),
+        )
+        .join('||');
+    final nextSignature = merged
+        .map(
+          (item) => [
+            item.id ?? item.localTempId ?? '',
+            item.message,
+            item.messageType,
+            item.attachment ?? '',
+            item.replyTo ?? '',
+            _stablePayloadSignature(item.payload),
+            item.sendStatus.name,
+          ].join('|'),
+        )
+        .join('||');
+    if (currentSignature == nextSignature && merged.length == messages.length) {
+      return;
+    }
+
+    final wasNearBottom = _isNearBottom();
+    setState(() {
+      messages = merged;
+    });
+    final latest = serverMessages.isEmpty ? null : serverMessages.last;
+    if (latest != null && !latest.isMe && !latest.isSystem) {
+      appRepository.unreadConversationCounts[widget.group.name] = 0;
+      unawaited(SupabaseService.markConversationRead(widget.group.name));
+    }
+    if (wasNearBottom && serverChanged) {
+      _scheduleScrollToBottom();
+    }
+  }
+
+  bool _isPendingDuplicateOfServer(
+    ChatMessage pending,
+    List<ChatMessage> server,
+  ) {
+    if (!pending.isMe) return false;
+    for (final row in server) {
+      if (!row.isMe) continue;
+      if ((row.messageType).trim() != (pending.messageType).trim()) continue;
+      if ((row.message).trim() != (pending.message).trim()) continue;
+      if ((row.attachment ?? '').trim() != (pending.attachment ?? '').trim()) {
+        continue;
+      }
+      if ((row.replyTo ?? '').trim() != (pending.replyTo ?? '').trim()) {
+        continue;
+      }
+      final pendingAt = pending.createdAt;
+      final rowAt = row.createdAt;
+      if (pendingAt == null || rowAt == null) return true;
+      final delta = (rowAt.millisecondsSinceEpoch -
+              pendingAt.millisecondsSinceEpoch)
+          .abs();
+      if (delta <= 5000) return true;
+    }
+    return false;
+  }
+
+  ChatMessage? _messageFromRealtimeRecord(Map<String, dynamic> record) {
+    final id = ((record['id'] as String?) ?? '').trim();
+    if (id.isEmpty) return null;
+
+    final senderProfileId = (record['sender_profile_id'] as String?)?.trim();
+    final isMe = senderProfileId == SupabaseService.currentUserId;
+    final knownFromTimeline = messages.firstWhere(
+      (item) => item.senderProfileId == senderProfileId,
+      orElse: () => const ChatMessage(
+        sender: 'Öğrenci',
+        message: '',
+        time: '-',
+        isMe: false,
+      ),
+    );
+    final senderOption = appRepository.students.firstWhere(
+      (item) => item.profileId == senderProfileId,
+      orElse: () => const StudentOption(name: 'Öğrenci', number: '-', role: '-'),
+    );
+
+    var messageText = (record['message'] as String?) ?? '';
+    var messageType =
+        ((record['message_type'] as String?) ?? 'text').trim().isEmpty
+        ? 'text'
+        : ((record['message_type'] as String?) ?? 'text').trim();
+
+    final rawPayload = record['payload_json'];
+    Map<String, dynamic>? payload = switch (rawPayload) {
+      Map<String, dynamic> value => value,
+      Map value => value.cast<String, dynamic>(),
+      _ => null,
+    };
+
+    if (payload == null && messageText.startsWith('__poll_payload__:')) {
+      final encoded = messageText.substring('__poll_payload__:'.length);
+      try {
+        final decoded = jsonDecode(encoded);
+        if (decoded is Map<String, dynamic>) {
+          payload = decoded;
+          messageType = 'poll';
+          messageText = '';
+        } else if (decoded is Map) {
+          payload = decoded.cast<String, dynamic>();
+          messageType = 'poll';
+          messageText = '';
+        }
+      } catch (_) {
+        // Keep text fallback.
+      }
+    }
+
+    return ChatMessage(
+      id: id,
+      senderProfileId: senderProfileId,
+      senderAvatarPath: isMe
+          ? appRepository.student.avatarPath
+          : (senderOption.avatarPath ?? knownFromTimeline.senderAvatarPath),
+      sender: isMe
+          ? appRepository.student.name
+          : (senderOption.name == 'Öğrenci'
+                ? knownFromTimeline.sender
+                : senderOption.name),
+      message: messageText,
+      time: _formatRealtimeTime((record['time_label'] as String?) ?? ''),
+      isMe: isMe,
+      replyTo: record['reply_to'] as String?,
+      attachment: record['attachment'] as String?,
+      messageType: messageType,
+      payload: payload,
+      isSystem: (record['is_system'] as bool?) ?? false,
+      createdAt: DateTime.tryParse((record['created_at'] as String?) ?? ''),
+      sendStatus: ChatSendStatus.sent,
+    );
+  }
+
+  String _formatRealtimeTime(String isoDate) {
+    final date = DateTime.tryParse(isoDate)?.toLocal();
+    if (date == null) return TimeOfDay.now().format(context);
+    final h = date.hour.toString().padLeft(2, '0');
+    final m = date.minute.toString().padLeft(2, '0');
+    return '$h:$m';
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state != AppLifecycleState.resumed) return;
+    unawaited(_bindActiveConversationRealtime());
+    unawaited(_refreshFromDatabase(keepScrollPosition: true, force: true));
   }
 
   Future<void> _refreshFromDatabase({
     bool keepScrollPosition = false,
     bool force = false,
   }) async {
-    final wasNearBottom = _isNearBottom();
     await SupabaseService.loadConversationForGroup(
       widget.group.name,
       force: force,
@@ -127,10 +588,18 @@ class _ChatPageState extends State<ChatPage> {
     setState(() {
       _reloadMessagesFromRepository();
       _lastOutgoingReadByPeer = readByPeer;
+      appRepository.unreadConversationCounts[widget.group.name] = 0;
     });
     unawaited(_prefetchConversationAttachments());
-    if (!keepScrollPosition || wasNearBottom) {
-      WidgetsBinding.instance.addPostFrameCallback((_) => _scrollToBottom());
+    if (!keepScrollPosition) {
+      _scheduleScrollToBottom();
+    }
+    if (_useInstantBottomScroll) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
+        _scrollToBottom(animated: false);
+        _useInstantBottomScroll = false;
+      });
     }
   }
 
@@ -176,7 +645,7 @@ class _ChatPageState extends State<ChatPage> {
         message.sender,
         message.message,
         message.messageType,
-        jsonEncode(message.payload ?? const <String, dynamic>{}),
+        _stablePayloadSignature(message.payload),
         message.replyTo ?? '',
         message.attachment ?? '',
         message.isMe ? '1' : '0',
@@ -193,9 +662,19 @@ class _ChatPageState extends State<ChatPage> {
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     if (ActiveConversationService.activeConversationName.value ==
         widget.group.name) {
       ActiveConversationService.setActive(null);
+    }
+    _initialBottomPinTimer?.cancel();
+    _activeConversationRealtimeReconnectTimer?.cancel();
+    _activeMessageRowsSubscription?.cancel();
+    _activeUnreadRowsSubscription?.cancel();
+    final activeChannel = _activeConversationRealtimeChannel;
+    if (activeChannel != null) {
+      unawaited(SupabaseService.client.removeChannel(activeChannel));
+      _activeConversationRealtimeChannel = null;
     }
     _conversationSubscription?.cancel();
     scrollController.removeListener(_onScroll);
@@ -214,9 +693,35 @@ class _ChatPageState extends State<ChatPage> {
 
   void _onScroll() {
     if (!scrollController.hasClients) return;
+    if (_initialBottomPinActive && !_programmaticScrollInFlight && !_isNearBottom()) {
+      _initialBottomPinActive = false;
+      _initialBottomPinTimer?.cancel();
+    }
     final shouldShow = !_isNearBottom();
     if (shouldShow == _showJumpToBottom) return;
     setState(() => _showJumpToBottom = shouldShow);
+  }
+
+  void _onImageBubbleLayoutSettled() {
+    if (!_initialBottomPinActive) return;
+    if (!scrollController.hasClients) return;
+    _scheduleScrollToBottom(animated: false);
+  }
+
+  void _scheduleScrollToBottom({bool animated = true}) {
+    if (_bottomScrollQueued) {
+      _queuedScrollAnimated = _queuedScrollAnimated && animated;
+      return;
+    }
+    _bottomScrollQueued = true;
+    _queuedScrollAnimated = animated;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _bottomScrollQueued = false;
+      if (!mounted) return;
+      final shouldAnimate = _queuedScrollAnimated;
+      _queuedScrollAnimated = true;
+      _scrollToBottom(animated: shouldAnimate);
+    });
   }
 
   StudentProfile get _directProfile {
@@ -242,9 +747,33 @@ class _ChatPageState extends State<ChatPage> {
     );
   }
 
-  void _scrollToBottom() {
+  void _scrollToBottom({bool animated = true}) {
     if (!scrollController.hasClients) return;
-    scrollController.jumpTo(scrollController.position.maxScrollExtent);
+    if (_autoScrollAnimating) return;
+    final target = scrollController.position.maxScrollExtent;
+    final distance = (target - scrollController.offset).abs();
+    if (distance < 8) return;
+    final shouldAnimate = animated && !_useInstantBottomScroll;
+    if (!shouldAnimate) {
+      _programmaticScrollInFlight = true;
+      scrollController.jumpTo(target);
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        _programmaticScrollInFlight = false;
+      });
+      return;
+    }
+    _programmaticScrollInFlight = true;
+    _autoScrollAnimating = true;
+    scrollController
+        .animateTo(
+          target,
+          duration: const Duration(milliseconds: 220),
+          curve: Curves.easeOutCubic,
+        )
+        .whenComplete(() {
+          _autoScrollAnimating = false;
+          _programmaticScrollInFlight = false;
+        });
   }
 
   Future<void> _pickDocumentAttachment() async {
@@ -483,7 +1012,7 @@ class _ChatPageState extends State<ChatPage> {
         _lastOutgoingReadByPeer = false;
       }
     });
-    WidgetsBinding.instance.addPostFrameCallback((_) => _scrollToBottom());
+    _scheduleScrollToBottom();
 
     try {
       await SupabaseService.sendMessage(
@@ -494,7 +1023,7 @@ class _ChatPageState extends State<ChatPage> {
       );
       if (!mounted) return;
       setState(_reloadMessagesFromRepository);
-      WidgetsBinding.instance.addPostFrameCallback((_) => _scrollToBottom());
+      _scheduleScrollToBottom();
     } catch (error) {
       if (!mounted) return;
       final failedIndex = messages.lastIndexWhere(
@@ -575,7 +1104,7 @@ class _ChatPageState extends State<ChatPage> {
         _lastOutgoingReadByPeer = false;
       }
     });
-    WidgetsBinding.instance.addPostFrameCallback((_) => _scrollToBottom());
+    _scheduleScrollToBottom();
 
     try {
       await SupabaseService.sendMessage(
@@ -587,7 +1116,7 @@ class _ChatPageState extends State<ChatPage> {
 
       if (!mounted) return;
       setState(_reloadMessagesFromRepository);
-      WidgetsBinding.instance.addPostFrameCallback((_) => _scrollToBottom());
+      _scheduleScrollToBottom();
     } catch (error) {
       if (!mounted) return;
       final failedIndex = messages.lastIndexWhere(
@@ -631,7 +1160,7 @@ class _ChatPageState extends State<ChatPage> {
       );
       if (!mounted) return;
       setState(_reloadMessagesFromRepository);
-      WidgetsBinding.instance.addPostFrameCallback((_) => _scrollToBottom());
+      _scheduleScrollToBottom();
     } catch (_) {
       if (!mounted) return;
       setState(() {
@@ -964,9 +1493,23 @@ class _ChatPageState extends State<ChatPage> {
     DateTime? previousDate;
     final unreadCount =
         appRepository.unreadConversationCounts[widget.group.name] ?? 0;
-    final unreadStartIndex = unreadCount > 0
-        ? (messages.length - unreadCount).clamp(0, messages.length)
-        : -1;
+    var unreadStartIndex = -1;
+    if (unreadCount > 0) {
+      final incomingIndexes = <int>[];
+      for (var i = 0; i < messages.length; i++) {
+        final item = messages[i];
+        if (!item.isMe && !item.isSystem) {
+          incomingIndexes.add(i);
+        }
+      }
+      if (incomingIndexes.isNotEmpty) {
+        final from = (incomingIndexes.length - unreadCount).clamp(
+          0,
+          incomingIndexes.length - 1,
+        );
+        unreadStartIndex = incomingIndexes[from];
+      }
+    }
 
     for (var index = 0; index < messages.length; index++) {
       final message = messages[index];
@@ -1045,22 +1588,6 @@ class _ChatPageState extends State<ChatPage> {
       return aId == bId;
     }
     return a.sender == b.sender && a.isMe == b.isMe;
-  }
-
-  bool _isLastOwnMessageInTimeline(
-    List<_ChatTimelineEntry> timeline,
-    int index,
-    ChatMessage message,
-  ) {
-    if (!message.isMe || message.isSystem) return false;
-    for (var i = index + 1; i < timeline.length; i++) {
-      final candidate = _timelineMessageAt(timeline, i);
-      if (candidate == null || candidate.isSystem) continue;
-      if (candidate.isMe) {
-        return false;
-      }
-    }
-    return true;
   }
 
   int _avatarIndexForName(String seed) {
@@ -1293,7 +1820,7 @@ class _ChatPageState extends State<ChatPage> {
                         shouldGroupSenderMeta && !sameAsNext;
                     final showReadByPeer =
                         widget.group.isDirect &&
-                        _isLastOwnMessageInTimeline(timeline, index, message) &&
+                        message.isMe &&
                         (_lastOutgoingReadByPeer ?? false);
 
                     if (message.isSystem) {
@@ -1339,6 +1866,7 @@ class _ChatPageState extends State<ChatPage> {
                               ? () =>
                                     unawaited(_openAttachment(imageAttachment))
                               : null,
+                          onImageLayoutSettled: _onImageBubbleLayoutSettled,
                           onPollVote: message.messageType == 'poll'
                               ? (optionId) => unawaited(_votePoll(message, optionId))
                               : null,
@@ -1625,7 +2153,7 @@ class _TimelineChip extends StatelessWidget {
     final isDark = Theme.of(context).brightness == Brightness.dark;
 
     return Padding(
-      padding: const EdgeInsets.only(bottom: 8),
+      padding: const EdgeInsets.symmetric(vertical: 12),
       child: Center(
         child: Container(
           padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
@@ -1955,6 +2483,7 @@ class _MessageBubble extends StatelessWidget {
     this.reaction,
     this.onImageTap,
     this.onAttachmentTap,
+    this.onImageLayoutSettled,
     this.onPollVote,
     this.isPollVoting = false,
     this.onSenderTap,
@@ -1968,6 +2497,7 @@ class _MessageBubble extends StatelessWidget {
   final String? reaction;
   final VoidCallback? onImageTap;
   final VoidCallback? onAttachmentTap;
+  final VoidCallback? onImageLayoutSettled;
   final ValueChanged<String>? onPollVote;
   final bool isPollVoting;
   final VoidCallback? onSenderTap;
@@ -1997,6 +2527,13 @@ class _MessageBubble extends StatelessWidget {
     final alignment = message.isMe
         ? CrossAxisAlignment.end
         : CrossAxisAlignment.start;
+    final hasImageAttachment =
+        message.attachment != null && _isImageAttachment(message.attachment!);
+    final hasOnlyImage =
+        hasImageAttachment &&
+        (message.message.trim().isEmpty) &&
+        message.replyTo == null &&
+        !(message.messageType == 'poll' && message.payload != null);
     final bubbleColor = message.isMe
         ? AppColors.teal
         : (isDark
@@ -2066,9 +2603,9 @@ class _MessageBubble extends StatelessWidget {
                   maxWidth: MediaQuery.of(context).size.width * 0.74,
                 ),
                 child: Container(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 11,
-                    vertical: 7,
+                  padding: EdgeInsets.symmetric(
+                    horizontal: hasOnlyImage ? 4 : 11,
+                    vertical: hasOnlyImage ? 4 : 7,
                   ),
                   decoration: BoxDecoration(
                     color: bubbleColor,
@@ -2115,11 +2652,10 @@ class _MessageBubble extends StatelessWidget {
                             onTap: onImageTap,
                             child: ClipRRect(
                               borderRadius: BorderRadius.circular(12),
-                              child: _CachedAttachmentImage(
+                              child: _ChatBubbleImageAttachment(
+                                key: ValueKey(message.attachment!),
                                 attachmentRef: message.attachment!,
-                                height: 220,
-                                width: 220,
-                                fit: BoxFit.cover,
+                                onLayoutSettled: onImageLayoutSettled,
                                 errorBuilder: (context, error, stackTrace) =>
                                     Container(
                                       height: 120,
@@ -2311,6 +2847,145 @@ class _CachedAttachmentImageState extends State<_CachedAttachmentImage> {
           height: widget.height,
           fit: widget.fit,
           gaplessPlayback: true,
+        );
+      },
+    );
+  }
+}
+
+class _ChatBubbleImageAttachment extends StatefulWidget {
+  const _ChatBubbleImageAttachment({
+    super.key,
+    required this.attachmentRef,
+    required this.errorBuilder,
+    this.onLayoutSettled,
+  });
+
+  final String attachmentRef;
+  final Widget Function(BuildContext, Object, StackTrace?) errorBuilder;
+  final VoidCallback? onLayoutSettled;
+
+  @override
+  State<_ChatBubbleImageAttachment> createState() =>
+      _ChatBubbleImageAttachmentState();
+}
+
+class _ChatBubbleImageAttachmentState extends State<_ChatBubbleImageAttachment> {
+  static final Map<String, Size> _sizeCache = <String, Size>{};
+
+  late Future<File> _localFuture;
+  Future<Size>? _sizeFuture;
+  Size? _lastReportedDisplaySize;
+
+  @override
+  void initState() {
+    super.initState();
+    _localFuture = MediaCacheService.ensureLocal(widget.attachmentRef);
+  }
+
+  @override
+  void didUpdateWidget(covariant _ChatBubbleImageAttachment oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.attachmentRef != widget.attachmentRef) {
+      _localFuture = MediaCacheService.ensureLocal(widget.attachmentRef);
+      _sizeFuture = null;
+    }
+  }
+
+  Future<Size> _readImageSize(File file) {
+    final cached = _sizeCache[widget.attachmentRef];
+    if (cached != null) {
+      return Future<Size>.value(cached);
+    }
+    return _sizeFuture ??= (() async {
+      final bytes = await file.readAsBytes();
+      final image = await decodeImageFromList(bytes);
+      final size = Size(image.width.toDouble(), image.height.toDouble());
+      _sizeCache[widget.attachmentRef] = size;
+      return size;
+    })();
+  }
+
+  Size _displaySizeFor(Size? sourceSize) {
+    final sourceW = sourceSize?.width ?? 1;
+    final sourceH = sourceSize?.height ?? 1;
+    final safeW = sourceW <= 0 ? 1 : sourceW;
+    final safeH = sourceH <= 0 ? 1 : sourceH;
+    final ratio = safeW / safeH;
+
+    const maxW = 240.0;
+    const maxH = 320.0;
+    var displayW = maxW;
+    var displayH = displayW / ratio;
+    if (displayH > maxH) {
+      displayH = maxH;
+      displayW = displayH * ratio;
+    }
+    if (displayW < 96) {
+      displayW = 96;
+      displayH = displayW / ratio;
+    }
+    return Size(displayW, displayH);
+  }
+
+  void _notifyLayoutIfNeeded(Size displaySize) {
+    if (widget.onLayoutSettled == null) return;
+    final last = _lastReportedDisplaySize;
+    if (last != null &&
+        (last.width - displaySize.width).abs() < 0.5 &&
+        (last.height - displaySize.height).abs() < 0.5) {
+      return;
+    }
+    _lastReportedDisplaySize = displaySize;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      widget.onLayoutSettled?.call();
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return FutureBuilder<File>(
+      future: _localFuture,
+      builder: (context, fileSnap) {
+        final cachedSize = _sizeCache[widget.attachmentRef];
+        final cachedDisplay = _displaySizeFor(cachedSize);
+        if (fileSnap.connectionState != ConnectionState.done) {
+          return Container(
+            width: cachedSize == null ? 210 : cachedDisplay.width,
+            height: cachedSize == null ? 210 : cachedDisplay.height,
+            color: Theme.of(context).colorScheme.surfaceContainerHighest,
+            alignment: Alignment.center,
+            child: const SizedBox(
+              width: 22,
+              height: 22,
+              child: CircularProgressIndicator(strokeWidth: 2),
+            ),
+          );
+        }
+        if (fileSnap.hasError || !fileSnap.hasData) {
+          return widget.errorBuilder(
+            context,
+            fileSnap.error ?? 'download_failed',
+            null,
+          );
+        }
+
+        final file = fileSnap.data!;
+        return FutureBuilder<Size>(
+          future: _readImageSize(file),
+          builder: (context, sizeSnap) {
+            final displaySize = _displaySizeFor(sizeSnap.data ?? cachedSize);
+            _notifyLayoutIfNeeded(displaySize);
+
+            return Image.file(
+              file,
+              width: displaySize.width,
+              height: displaySize.height,
+              fit: BoxFit.cover,
+              gaplessPlayback: true,
+            );
+          },
         );
       },
     );

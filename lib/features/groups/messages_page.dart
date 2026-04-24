@@ -2,8 +2,10 @@ import 'dart:async';
 import 'dart:ui';
 
 import 'package:flutter/cupertino.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:supabase_flutter/supabase_flutter.dart';
 
 import '../../core/data/mock_data.dart';
 import '../../core/data/repository_provider.dart';
@@ -28,10 +30,16 @@ class MessagesPage extends StatefulWidget {
 class _MessagesPageState extends State<MessagesPage> {
   bool expanded = false;
   bool _loadingPreviews = false;
+  bool _refreshQueued = false;
   String _query = '';
   Timer? _realtimeDebounce;
   _ConversationSnapshot? _pendingSnapshot;
   StreamSubscription<String>? _conversationSubscription;
+  StreamSubscription<RealtimeTableEvent>? _tableEventsSubscription;
+  RealtimeChannel? _messagesRealtimeChannel;
+  Timer? _messagesRealtimeReconnectTimer;
+  bool _messagesRealtimeConnecting = false;
+  bool _messagesRealtimeSubscribed = false;
 
   @override
   void initState() {
@@ -43,27 +51,155 @@ class _MessagesPageState extends State<MessagesPage> {
   @override
   void dispose() {
     _realtimeDebounce?.cancel();
+    _messagesRealtimeReconnectTimer?.cancel();
     _conversationSubscription?.cancel();
+    _tableEventsSubscription?.cancel();
+    final channel = _messagesRealtimeChannel;
+    if (channel != null) {
+      unawaited(SupabaseService.client.removeChannel(channel));
+      _messagesRealtimeChannel = null;
+    }
     super.dispose();
   }
 
   Future<void> _bindRealtime() async {
     await SupabaseService.ensureConversationRealtime();
     _conversationSubscription = SupabaseService.conversationEvents.listen((_) {
-      _realtimeDebounce?.cancel();
-      _realtimeDebounce = Timer(const Duration(milliseconds: 400), () async {
-        await _ensurePreviewsLoaded(force: true);
-      });
+      _schedulePreviewRefresh();
+    });
+    _tableEventsSubscription = SupabaseService.realtimeTableEvents.listen((
+      event,
+    ) {
+      final table = event.table;
+      if (table == SupabaseService.messagesTableName ||
+          table == SupabaseService.unreadCountsTableName) {
+        _schedulePreviewRefresh();
+      }
+    });
+    await _ensureMessagesRealtimeChannel();
+  }
+
+  Future<void> _ensureMessagesRealtimeChannel() async {
+    if (!mounted) return;
+    if (_messagesRealtimeConnecting) return;
+
+    final existing = _messagesRealtimeChannel;
+    if (existing != null) {
+      final channels = SupabaseService.client.getChannels();
+      if (channels.contains(existing) && _messagesRealtimeSubscribed) {
+        return;
+      }
+      try {
+        await SupabaseService.client.removeChannel(existing);
+      } catch (_) {
+        // Ignore cleanup errors.
+      }
+      _messagesRealtimeChannel = null;
+      _messagesRealtimeSubscribed = false;
+    }
+
+    _messagesRealtimeConnecting = true;
+    try {
+      final uid = SupabaseService.currentUserId ?? 'anon';
+      final channel = SupabaseService.client.channel(
+        'messages-page-$uid-${DateTime.now().millisecondsSinceEpoch}',
+      );
+      channel
+          .onPostgresChanges(
+            event: PostgresChangeEvent.all,
+            schema: 'public',
+            table: SupabaseService.messagesTableName,
+            callback: (_) => _schedulePreviewRefresh(),
+          )
+          .onPostgresChanges(
+            event: PostgresChangeEvent.all,
+            schema: 'public',
+            table: SupabaseService.unreadCountsTableName,
+            callback: (_) => _schedulePreviewRefresh(),
+          )
+          .onPostgresChanges(
+            event: PostgresChangeEvent.all,
+            schema: 'public',
+            table: SupabaseService.groupsTableName,
+            callback: (_) => _schedulePreviewRefresh(),
+          )
+          .onPostgresChanges(
+            event: PostgresChangeEvent.all,
+            schema: 'public',
+            table: SupabaseService.groupMembersTableName,
+            callback: (_) => _schedulePreviewRefresh(),
+          )
+          .subscribe((status, [error]) {
+            _onMessagesRealtimeStatus(status: status, error: error);
+          });
+      _messagesRealtimeChannel = channel;
+    } finally {
+      _messagesRealtimeConnecting = false;
+    }
+  }
+
+  void _onMessagesRealtimeStatus({
+    required RealtimeSubscribeStatus status,
+    Object? error,
+  }) {
+    final statusName = status.toString().split('.').last;
+    if (statusName == 'subscribed') {
+      _messagesRealtimeSubscribed = true;
+      _messagesRealtimeReconnectTimer?.cancel();
+      _messagesRealtimeReconnectTimer = null;
+      _schedulePreviewRefresh();
+      return;
+    }
+    if (statusName == 'closed' ||
+        statusName == 'timedOut' ||
+        statusName == 'channelError') {
+      _messagesRealtimeSubscribed = false;
+      _scheduleMessagesRealtimeReconnect();
+      if (statusName == 'channelError' && error != null && kDebugMode) {
+        debugPrint(
+          '[MessagesPageRealtime] channelError: $error. '
+          'chat_realtime_unread_setup.sql canlı DBde eksik olabilir.',
+        );
+      }
+    }
+  }
+
+  void _scheduleMessagesRealtimeReconnect() {
+    if (!mounted) return;
+    if (_messagesRealtimeReconnectTimer != null) return;
+    _messagesRealtimeReconnectTimer = Timer(
+      const Duration(milliseconds: 900),
+      () async {
+        _messagesRealtimeReconnectTimer = null;
+        await _ensureMessagesRealtimeChannel();
+        _schedulePreviewRefresh();
+      },
+    );
+  }
+
+  void _schedulePreviewRefresh() {
+    if (!mounted) return;
+    _realtimeDebounce?.cancel();
+    _realtimeDebounce = Timer(const Duration(milliseconds: 40), () async {
+      await _ensurePreviewsLoaded(force: true);
     });
   }
 
   Future<void> _ensurePreviewsLoaded({bool force = false}) async {
-    if (_loadingPreviews) return;
+    if (_loadingPreviews) {
+      _refreshQueued = true;
+      return;
+    }
     _loadingPreviews = true;
     try {
       await SupabaseService.loadAllConversationPreviews(force: force);
     } finally {
       _loadingPreviews = false;
+    }
+    if (_refreshQueued) {
+      _refreshQueued = false;
+      await _ensurePreviewsLoaded(force: true);
+      return;
     }
     if (!mounted) return;
     setState(() {});
@@ -95,6 +231,10 @@ class _MessagesPageState extends State<MessagesPage> {
   }
 
   Future<void> _openChat(GroupItem group) async {
+    setState(() {
+      appRepository.unreadConversationCounts[group.name] = 0;
+    });
+    widget.onDataChanged?.call();
     await Future.wait([
       Future<void>(() async {
         try {

@@ -39,11 +39,11 @@ class NotificationRuntimeService {
   static Future<void> _handleRealtime(RealtimeTableEvent event) async {
     if (event.event != PostgresChangeEvent.insert) return;
     final prefs = await NotificationPreferencesService.load();
-    if (event.table == 'messages') {
+    if (event.table == SupabaseService.messagesTableName) {
       await _handleMessageInsert(event.record, prefs);
       return;
     }
-    if (event.table == 'announcements') {
+    if (event.table == SupabaseService.announcementsTableName) {
       await _handleAnnouncementInsert(event.record, prefs);
       return;
     }
