@@ -37,11 +37,14 @@ class _AnnouncementsPageState extends State<AnnouncementsPage> {
           padding: const EdgeInsets.fromLTRB(0, 16, 0, 120),
           sliver: SliverList(
             delegate: SliverChildListDelegate([
-              const HeroCard(
-                compact: true,
-                title: 'Duyurular',
-                subtitle:
-                    'Resmi akislari scope bazli filtrele ve yeni güncellemeleri kacirma.',
+              Text(
+                'Duyurular',
+                style: Theme.of(context).textTheme.headlineSmall?.copyWith(
+                  fontWeight: FontWeight.w700,
+                ),
+              ),
+              const SizedBox(height: 10),
+              const _HeaderBadgeRow(
                 badges: [
                   HeroCardBadge(label: '2 yeni'),
                   HeroCardBadge(
@@ -87,5 +90,16 @@ class _AnnouncementsPageState extends State<AnnouncementsPage> {
         ),
       ],
     );
+  }
+}
+
+class _HeaderBadgeRow extends StatelessWidget {
+  const _HeaderBadgeRow({required this.badges});
+
+  final List<Widget> badges;
+
+  @override
+  Widget build(BuildContext context) {
+    return Wrap(spacing: 8, runSpacing: 8, children: badges);
   }
 }

@@ -32,13 +32,16 @@ class _AssignmentsPageState extends State<AssignmentsPage> {
           padding: const EdgeInsets.fromLTRB(0, 16, 0, 120),
           sliver: SliverList(
             delegate: SliverChildListDelegate([
-              const HeroCard(
-                compact: true,
-                title: 'Ödevler',
-                subtitle:
-                    'Aktif, tamamlanan ve geciken teslimleri tek listede yonet.',
+              Text(
+                'Ödevler',
+                style: Theme.of(context).textTheme.headlineSmall?.copyWith(
+                  fontWeight: FontWeight.w700,
+                ),
+              ),
+              const SizedBox(height: 10),
+              const _HeaderBadgeRow(
                 badges: [
-                  HeroCardBadge(label: '3 acik is'),
+                  HeroCardBadge(label: '3 açık iş'),
                   HeroCardBadge(
                     label: '1 geciken',
                     variant: TagBadgeVariant.warning,
@@ -90,5 +93,16 @@ class _AssignmentsPageState extends State<AssignmentsPage> {
         ),
       ],
     );
+  }
+}
+
+class _HeaderBadgeRow extends StatelessWidget {
+  const _HeaderBadgeRow({required this.badges});
+
+  final List<Widget> badges;
+
+  @override
+  Widget build(BuildContext context) {
+    return Wrap(spacing: 8, runSpacing: 8, children: badges);
   }
 }

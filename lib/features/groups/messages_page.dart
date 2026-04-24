@@ -1,7 +1,9 @@
 import 'dart:async';
+import 'dart:ui';
 
 import 'package:flutter/cupertino.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
 import '../../core/data/mock_data.dart';
 import '../../core/data/repository_provider.dart';
@@ -9,7 +11,6 @@ import '../../core/models/mock_models.dart';
 import '../../core/supabase/supabase_service.dart';
 import '../../theme/colors.dart';
 import '../../widgets/glass_card.dart';
-import '../../widgets/section_header.dart';
 import '../../widgets/tag_badge.dart';
 import 'chat_page.dart';
 import 'create_group_page.dart';
@@ -125,36 +126,12 @@ class _MessagesPageState extends State<MessagesPage> {
     widget.onDataChanged?.call();
   }
 
-  Future<void> _showConversationActions(GroupItem group) async {
-    final selected = await showModalBottomSheet<String>(
-      context: context,
-      builder: (context) => SafeArea(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            ListTile(
-              leading: const Icon(CupertinoIcons.pin),
-              title: Text(
-                (MockData.conversationPinned[group.name] ?? false)
-                    ? 'Sabitlemeyi Kaldır'
-                    : 'Sabitle',
-              ),
-              onTap: () => Navigator.of(context).pop('pin'),
-            ),
-            ListTile(
-              leading: const Icon(CupertinoIcons.bell_slash),
-              title: Text(group.muted ? 'Sessizi Kaldır' : 'Sessize Al'),
-              onTap: () => Navigator.of(context).pop('mute'),
-            ),
-            ListTile(
-              leading: const Icon(CupertinoIcons.delete),
-              title: const Text('Sohbeti Sil'),
-              onTap: () => Navigator.of(context).pop('delete'),
-            ),
-          ],
-        ),
-      ),
-    );
+  Future<void> _showConversationActions(
+    GroupItem group,
+    LongPressStartDetails details,
+  ) async {
+    await HapticFeedback.mediumImpact();
+    final selected = await _showConversationFocusOverlay(group, details);
 
     if (!mounted || selected == null) return;
 
@@ -181,6 +158,130 @@ class _MessagesPageState extends State<MessagesPage> {
     if (selected == 'delete') {
       await _deleteConversationWithUndo(group);
     }
+  }
+
+  Future<String?> _showConversationFocusOverlay(
+    GroupItem group,
+    LongPressStartDetails details,
+  ) {
+    final pinned = MockData.conversationPinned[group.name] ?? false;
+    return showGeneralDialog<String>(
+      context: context,
+      barrierDismissible: true,
+      barrierLabel: 'Sohbet işlemleri',
+      barrierColor: Colors.transparent,
+      transitionDuration: const Duration(milliseconds: 180),
+      transitionBuilder: (context, animation, _, child) {
+        final curved = CurvedAnimation(
+          parent: animation,
+          curve: Curves.easeOut,
+        );
+        return FadeTransition(
+          opacity: curved,
+          child: SlideTransition(
+            position: Tween<Offset>(
+              begin: const Offset(0, 0.02),
+              end: Offset.zero,
+            ).animate(curved),
+            child: ScaleTransition(
+              scale: Tween<double>(begin: 0.965, end: 1).animate(curved),
+              child: child,
+            ),
+          ),
+        );
+      },
+      pageBuilder: (context, _, __) {
+        final theme = Theme.of(context);
+        final isDark = theme.brightness == Brightness.dark;
+        final media = MediaQuery.of(context);
+        final bubbleWidth = (media.size.width - 32)
+            .clamp(260.0, 360.0)
+            .toDouble();
+        const bubbleHeight = 84.0;
+        const topBarHeight = 52.0;
+        const verticalGap = 6.0;
+        const actionHeight = 54.0 * 3;
+        final safeTop = media.padding.top + 6;
+        final safeBottom = media.size.height - media.padding.bottom - 6;
+        final minBubbleTop = safeTop + topBarHeight + verticalGap;
+        final maxBubbleTop =
+            safeBottom - actionHeight - verticalGap - bubbleHeight;
+        final preferredBubbleTop =
+            details.globalPosition.dy - (bubbleHeight * 0.6);
+        final bubbleTop = (maxBubbleTop < minBubbleTop)
+            ? minBubbleTop
+            : preferredBubbleTop.clamp(minBubbleTop, maxBubbleTop);
+        final actionTop = bubbleTop + bubbleHeight + verticalGap;
+
+        return Material(
+          color: Colors.transparent,
+          child: Stack(
+            children: [
+              Positioned.fill(
+                child: GestureDetector(
+                  behavior: HitTestBehavior.opaque,
+                  onTap: () => Navigator.of(context).pop(),
+                  child: BackdropFilter(
+                    filter: ImageFilter.blur(sigmaX: 10, sigmaY: 10),
+                    child: Container(
+                      color: Colors.black.withValues(
+                        alpha: isDark ? 0.34 : 0.22,
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+              Positioned(
+                left: 16,
+                top: bubbleTop - topBarHeight - verticalGap,
+                child: _ConversationTopBar(
+                  pinned: pinned,
+                  muted: group.muted,
+                  onPinTap: () => Navigator.of(context).pop('pin'),
+                  onMuteTap: () => Navigator.of(context).pop('mute'),
+                  onDeleteTap: () => Navigator.of(context).pop('delete'),
+                ),
+              ),
+              Positioned(
+                left: 16,
+                top: bubbleTop,
+                child: _ConversationFocusCard(
+                  group: group,
+                  previewText: _conversationPreviewText(group),
+                  width: bubbleWidth,
+                ),
+              ),
+              Positioned(
+                left: 16,
+                top: actionTop,
+                child: _ConversationActionSheet(
+                  width: bubbleWidth,
+                  items: [
+                    _ConversationActionItem(
+                      label: pinned ? 'Sabitlemeyi Kaldır' : 'Sabitle',
+                      icon: CupertinoIcons.pin,
+                      value: 'pin',
+                    ),
+                    _ConversationActionItem(
+                      label: group.muted ? 'Sessizi Kaldır' : 'Sessize Al',
+                      icon: CupertinoIcons.bell_slash,
+                      value: 'mute',
+                    ),
+                    const _ConversationActionItem(
+                      label: 'Sohbeti Sil',
+                      icon: CupertinoIcons.delete,
+                      value: 'delete',
+                      destructive: true,
+                    ),
+                  ],
+                  onSelected: (value) => Navigator.of(context).pop(value),
+                ),
+              ),
+            ],
+          ),
+        );
+      },
+    );
   }
 
   Future<void> _deleteConversationWithUndo(GroupItem group) async {
@@ -270,59 +371,105 @@ class _MessagesPageState extends State<MessagesPage> {
     if (hasGroups && !hasPreview && !_loadingPreviews) {
       Future<void>(() => _ensurePreviewsLoaded());
     }
+    final groups = _sortedGroups();
+    final theme = Theme.of(context);
+    final isDark = theme.brightness == Brightness.dark;
+    final surface = isDark
+        ? theme.colorScheme.surfaceContainerHighest.withValues(alpha: 0.88)
+        : theme.colorScheme.surface.withValues(alpha: 0.74);
+    final mutedText = theme.textTheme.bodySmall?.color?.withValues(alpha: 0.86);
+    final borderColor = isDark
+        ? theme.colorScheme.outline.withValues(alpha: 0.72)
+        : Colors.white.withValues(alpha: 0.4);
+    final listBorderColor = isDark
+        ? theme.colorScheme.outline.withValues(alpha: 0.64)
+        : Colors.white.withValues(alpha: 0.34);
 
     return Stack(
       children: [
         ListView(
-          padding: const EdgeInsets.fromLTRB(0, 16, 0, 120),
+          padding: const EdgeInsets.fromLTRB(0, 18, 0, 120),
           children: [
-            const SectionHeader(
-              title: 'Sohbetler',
-              subtitle: 'Gruplar ve direkt mesajlar',
+            Row(
+              children: [
+                Expanded(
+                  child: Text(
+                    'Sohbetler',
+                    style: theme.textTheme.headlineSmall?.copyWith(
+                      fontWeight: FontWeight.w700,
+                      color: isDark
+                          ? theme.colorScheme.onSurface.withValues(alpha: 0.9)
+                          : null,
+                    ),
+                  ),
+                ),
+              ],
             ),
-            const SizedBox(height: 12),
-            GlassCard(
+            const SizedBox(height: 14),
+            DecoratedBox(
+              decoration: BoxDecoration(
+                color: surface,
+                borderRadius: BorderRadius.circular(20),
+                border: Border.all(color: borderColor),
+              ),
               child: TextField(
                 onChanged: (value) => setState(() => _query = value),
-                style: const TextStyle(
-                  fontSize: 15,
-                  fontWeight: FontWeight.w400,
-                  height: 1.2,
-                ),
-                decoration: const InputDecoration(
-                  isDense: true,
+                style: theme.textTheme.bodyMedium,
+                decoration: InputDecoration(
                   hintText: 'Sohbet ara',
-                  hintStyle: TextStyle(fontSize: 14),
-                  prefixIcon: Icon(CupertinoIcons.search, size: 18),
-                  prefixIconConstraints: BoxConstraints(
-                    minWidth: 34,
-                    minHeight: 34,
+                  hintStyle: theme.textTheme.bodyMedium?.copyWith(
+                    color: mutedText,
                   ),
-                  contentPadding: EdgeInsets.symmetric(
-                    horizontal: 8,
-                    vertical: 8,
+                  prefixIcon: const Icon(CupertinoIcons.search, size: 19),
+                  prefixIconConstraints: const BoxConstraints(
+                    minWidth: 38,
+                    minHeight: 38,
+                  ),
+                  contentPadding: const EdgeInsets.symmetric(
+                    horizontal: 10,
+                    vertical: 12,
                   ),
                   border: InputBorder.none,
                 ),
               ),
             ),
-            const SizedBox(height: 14),
-            if (_sortedGroups().isEmpty)
-              GlassCard(
+            const SizedBox(height: 10),
+            if (groups.isEmpty)
+              Container(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 16,
+                  vertical: 20,
+                ),
+                decoration: BoxDecoration(
+                  color: surface,
+                  borderRadius: BorderRadius.circular(18),
+                ),
                 child: Text(
                   _query.trim().isNotEmpty
                       ? 'Filtreye uyan sohbet bulunamadı.'
                       : 'Henüz sohbet yok.',
-                  style: Theme.of(context).textTheme.bodyMedium,
+                  style: theme.textTheme.bodyMedium,
                 ),
               )
             else
-              ..._sortedGroups().map(
-                (group) => _GroupCard(
-                  group: group,
-                  previewText: _conversationPreviewText(group),
-                  onTap: () => _openChat(group),
-                  onLongPress: () => _showConversationActions(group),
+              Container(
+                decoration: BoxDecoration(
+                  color: surface,
+                  borderRadius: BorderRadius.circular(22),
+                  border: Border.all(color: listBorderColor),
+                ),
+                child: Column(
+                  children: [
+                    for (var i = 0; i < groups.length; i++)
+                      _GroupCard(
+                        group: groups[i],
+                        previewText: _conversationPreviewText(groups[i]),
+                        onTap: () => _openChat(groups[i]),
+                        onLongPressStart: (details) =>
+                            _showConversationActions(groups[i], details),
+                        showDivider: i != groups.length - 1,
+                      ),
+                  ],
                 ),
               ),
           ],
@@ -359,6 +506,17 @@ class _MessagesPageState extends State<MessagesPage> {
     if (lastMessage == null) {
       return MockData.conversationLastMessage[group.name] ?? 'Henüz mesaj yok';
     }
+    final basePreview = _messagePreviewLabel(lastMessage);
+    if (!group.isDirect && !lastMessage.isMe) {
+      final sender = lastMessage.sender.trim().isEmpty
+          ? 'Kullanıcı'
+          : lastMessage.sender;
+      return '$sender: $basePreview';
+    }
+    return basePreview;
+  }
+
+  String _messagePreviewLabel(ChatMessage lastMessage) {
     if ((lastMessage.message).trim().isNotEmpty) {
       return lastMessage.message;
     }
@@ -448,13 +606,15 @@ class _GroupCard extends StatelessWidget {
     required this.group,
     required this.previewText,
     required this.onTap,
-    required this.onLongPress,
+    required this.onLongPressStart,
+    required this.showDivider,
   });
 
   final GroupItem group;
   final String previewText;
   final VoidCallback onTap;
-  final VoidCallback onLongPress;
+  final ValueChanged<LongPressStartDetails> onLongPressStart;
+  final bool showDivider;
 
   List<Color> _avatarColors() {
     return switch (group.avatarIndex) {
@@ -467,6 +627,10 @@ class _GroupCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final dividerColor = theme.brightness == Brightness.light
+        ? AppColors.ink.withValues(alpha: 0.16)
+        : theme.colorScheme.outline.withValues(alpha: 0.52);
     final unreadCount = appRepository.unreadConversationCounts[group.name] ?? 0;
     final pinned = MockData.conversationPinned[group.name] ?? false;
     final activity = MockData.conversationLastActivity[group.name];
@@ -476,94 +640,124 @@ class _GroupCard extends StatelessWidget {
             DateTime.fromMillisecondsSinceEpoch(activity).toLocal(),
           ).format(context);
 
-    return Padding(
-      padding: const EdgeInsets.only(bottom: 8),
-      child: GlassCard(
-        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-        child: InkWell(
-          onTap: onTap,
-          onLongPress: onLongPress,
-          child: Row(
-            children: [
-              Container(
-                width: 44,
-                height: 44,
-                decoration: BoxDecoration(
-                  gradient: LinearGradient(colors: _avatarColors()),
-                  shape: BoxShape.circle,
-                  image:
-                      (group.avatarPath != null && group.avatarPath!.isNotEmpty)
-                      ? DecorationImage(
-                          image: NetworkImage(group.avatarPath!),
-                          fit: BoxFit.cover,
-                        )
-                      : null,
-                ),
-                child: (group.avatarPath == null || group.avatarPath!.isEmpty)
-                    ? Icon(
-                        group.isDirect
-                            ? CupertinoIcons.person_fill
-                            : CupertinoIcons.person_3_fill,
-                        color: Colors.white,
-                        size: 19,
-                      )
-                    : null,
-              ),
-              const SizedBox(width: 12),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      group.name,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: Theme.of(context).textTheme.titleMedium?.copyWith(
-                        fontSize: 15,
-                        fontWeight: FontWeight.w600,
-                        height: 1.1,
-                      ),
+    return GestureDetector(
+      behavior: HitTestBehavior.opaque,
+      onTap: onTap,
+      onLongPressStart: onLongPressStart,
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 3),
+        child: Column(
+          children: [
+            Padding(
+              padding: const EdgeInsets.symmetric(vertical: 9),
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Container(
+                    width: 54,
+                    height: 54,
+                    decoration: BoxDecoration(
+                      gradient: LinearGradient(colors: _avatarColors()),
+                      shape: BoxShape.circle,
+                      image:
+                          (group.avatarPath != null &&
+                              group.avatarPath!.isNotEmpty)
+                          ? DecorationImage(
+                              image: NetworkImage(group.avatarPath!),
+                              fit: BoxFit.cover,
+                            )
+                          : null,
                     ),
-                    const SizedBox(height: 2),
-                    Text(
-                      group.isReadOnly
-                          ? (group.readOnlyReason ?? 'Bu gruptan ayrıldın')
-                          : previewText,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: Theme.of(context).textTheme.bodyMedium?.copyWith(
-                        fontSize: 12.8,
-                        height: 1.15,
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-              if (activityLabel.isNotEmpty)
-                Padding(
-                  padding: const EdgeInsets.only(right: 8),
-                  child: Text(
-                    activityLabel,
-                    style: Theme.of(
-                      context,
-                    ).textTheme.bodySmall?.copyWith(fontSize: 11),
+                    child:
+                        (group.avatarPath == null || group.avatarPath!.isEmpty)
+                        ? Icon(
+                            group.isDirect
+                                ? CupertinoIcons.person_fill
+                                : CupertinoIcons.person_3_fill,
+                            color: Colors.white,
+                            size: 22,
+                          )
+                        : null,
                   ),
-                ),
-              if (unreadCount > 0) ...[
-                TagBadge(
-                  label: '$unreadCount',
-                  variant: TagBadgeVariant.warning,
-                ),
-                const SizedBox(width: 8),
-              ],
-              if (pinned) ...[
-                const Icon(CupertinoIcons.pin_fill, size: 16),
-                const SizedBox(width: 8),
-              ],
-              if (group.muted)
-                const Icon(CupertinoIcons.bell_slash_fill, size: 18),
-            ],
-          ),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Row(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Expanded(
+                              child: Text(
+                                group.name,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: theme.textTheme.titleMedium?.copyWith(
+                                  fontWeight: FontWeight.w600,
+                                  height: 1.1,
+                                ),
+                              ),
+                            ),
+                            if (activityLabel.isNotEmpty)
+                              Text(
+                                activityLabel,
+                                style: theme.textTheme.bodySmall?.copyWith(
+                                  fontSize: 11,
+                                ),
+                              ),
+                          ],
+                        ),
+                        const SizedBox(height: 4),
+                        Row(
+                          children: [
+                            Expanded(
+                              child: Text(
+                                group.isReadOnly
+                                    ? (group.readOnlyReason ??
+                                          'Bu gruptan ayrıldın')
+                                    : previewText,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: theme.textTheme.bodyMedium?.copyWith(
+                                  fontSize: 13,
+                                  height: 1.18,
+                                ),
+                              ),
+                            ),
+                            if (unreadCount > 0) ...[
+                              const SizedBox(width: 8),
+                              TagBadge(
+                                label: '$unreadCount',
+                                variant: TagBadgeVariant.warning,
+                              ),
+                            ],
+                            if (pinned) ...[
+                              const SizedBox(width: 6),
+                              const Icon(CupertinoIcons.pin_fill, size: 15),
+                            ],
+                            if (group.muted) ...[
+                              const SizedBox(width: 6),
+                              const Icon(
+                                CupertinoIcons.bell_slash_fill,
+                                size: 15,
+                              ),
+                            ],
+                          ],
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            if (showDivider)
+              Divider(
+                height: 1,
+                thickness: 0.55,
+                color: dividerColor,
+                indent: 66,
+              ),
+          ],
         ),
       ),
     );
@@ -590,6 +784,326 @@ class _ActionBubble extends StatelessWidget {
             children: [
               Text(label, style: Theme.of(context).textTheme.labelLarge),
             ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _ConversationFocusCard extends StatelessWidget {
+  const _ConversationFocusCard({
+    required this.group,
+    required this.previewText,
+    required this.width,
+  });
+
+  final GroupItem group;
+  final String previewText;
+  final double width;
+
+  List<Color> _avatarColors() {
+    return switch (group.avatarIndex) {
+      1 => const [AppColors.sunrise, AppColors.coral],
+      2 => const [AppColors.coral, AppColors.ink],
+      3 => const [AppColors.teal, AppColors.sunrise],
+      _ => const [AppColors.ink, AppColors.teal],
+    };
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final unreadCount = appRepository.unreadConversationCounts[group.name] ?? 0;
+    final pinned = MockData.conversationPinned[group.name] ?? false;
+
+    return SizedBox(
+      width: width,
+      child: GlassCard(
+        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+        child: Row(
+          children: [
+            Container(
+              width: 52,
+              height: 52,
+              decoration: BoxDecoration(
+                gradient: LinearGradient(colors: _avatarColors()),
+                shape: BoxShape.circle,
+                image:
+                    (group.avatarPath != null && group.avatarPath!.isNotEmpty)
+                    ? DecorationImage(
+                        image: NetworkImage(group.avatarPath!),
+                        fit: BoxFit.cover,
+                      )
+                    : null,
+              ),
+              child: (group.avatarPath == null || group.avatarPath!.isEmpty)
+                  ? Icon(
+                      group.isDirect
+                          ? CupertinoIcons.person_fill
+                          : CupertinoIcons.person_3_fill,
+                      color: Colors.white,
+                      size: 22,
+                    )
+                  : null,
+            ),
+            const SizedBox(width: 12),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    group.name,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: theme.textTheme.titleMedium?.copyWith(
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                  const SizedBox(height: 4),
+                  Text(
+                    group.isReadOnly
+                        ? (group.readOnlyReason ?? 'Bu gruptan ayrıldın')
+                        : previewText,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: theme.textTheme.bodyMedium,
+                  ),
+                ],
+              ),
+            ),
+            if (unreadCount > 0) ...[
+              const SizedBox(width: 8),
+              TagBadge(label: '$unreadCount', variant: TagBadgeVariant.warning),
+            ],
+            if (pinned) ...[
+              const SizedBox(width: 6),
+              const Icon(CupertinoIcons.pin_fill, size: 15),
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _ConversationTopBar extends StatelessWidget {
+  const _ConversationTopBar({
+    required this.pinned,
+    required this.muted,
+    required this.onPinTap,
+    required this.onMuteTap,
+    required this.onDeleteTap,
+  });
+
+  final bool pinned;
+  final bool muted;
+  final VoidCallback onPinTap;
+  final VoidCallback onMuteTap;
+  final VoidCallback onDeleteTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final isDark = theme.brightness == Brightness.dark;
+    return Container(
+      height: 52,
+      padding: const EdgeInsets.symmetric(horizontal: 8),
+      decoration: BoxDecoration(
+        color: isDark ? const Color(0xE6222A35) : const Color(0xF3FFFFFF),
+        borderRadius: BorderRadius.circular(999),
+        border: Border.all(
+          color: theme.colorScheme.outline.withValues(alpha: 0.45),
+        ),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          _ConversationIconButton(
+            icon: pinned ? CupertinoIcons.pin_slash : CupertinoIcons.pin,
+            onTap: onPinTap,
+          ),
+          _ConversationIconButton(
+            icon: muted ? CupertinoIcons.bell : CupertinoIcons.bell_slash,
+            onTap: onMuteTap,
+          ),
+          _ConversationIconButton(
+            icon: CupertinoIcons.delete,
+            onTap: onDeleteTap,
+            destructive: true,
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _ConversationIconButton extends StatefulWidget {
+  const _ConversationIconButton({
+    required this.icon,
+    required this.onTap,
+    this.destructive = false,
+  });
+
+  final IconData icon;
+  final VoidCallback onTap;
+  final bool destructive;
+
+  @override
+  State<_ConversationIconButton> createState() =>
+      _ConversationIconButtonState();
+}
+
+class _ConversationIconButtonState extends State<_ConversationIconButton> {
+  bool _pressed = false;
+
+  @override
+  Widget build(BuildContext context) {
+    return AnimatedScale(
+      duration: const Duration(milliseconds: 110),
+      scale: _pressed ? 0.9 : 1,
+      child: Material(
+        color: Colors.transparent,
+        child: InkWell(
+          borderRadius: BorderRadius.circular(999),
+          onTap: () async {
+            await HapticFeedback.selectionClick();
+            widget.onTap();
+          },
+          onTapDown: (_) => setState(() => _pressed = true),
+          onTapCancel: () => setState(() => _pressed = false),
+          onTapUp: (_) => setState(() => _pressed = false),
+          child: Container(
+            width: 40,
+            height: 40,
+            alignment: Alignment.center,
+            child: Icon(
+              widget.icon,
+              size: 20,
+              color: widget.destructive ? AppColors.coral : null,
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _ConversationActionItem {
+  const _ConversationActionItem({
+    required this.label,
+    required this.icon,
+    required this.value,
+    this.destructive = false,
+  });
+
+  final String label;
+  final IconData icon;
+  final String value;
+  final bool destructive;
+}
+
+class _ConversationActionSheet extends StatelessWidget {
+  const _ConversationActionSheet({
+    required this.width,
+    required this.items,
+    required this.onSelected,
+  });
+
+  final double width;
+  final List<_ConversationActionItem> items;
+  final ValueChanged<String> onSelected;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final isDark = theme.brightness == Brightness.dark;
+    return Container(
+      width: width,
+      decoration: BoxDecoration(
+        color: isDark ? const Color(0xE6222A35) : const Color(0xF3FFFFFF),
+        borderRadius: BorderRadius.circular(18),
+        border: Border.all(
+          color: theme.colorScheme.outline.withValues(alpha: 0.4),
+        ),
+      ),
+      child: Column(
+        children: [
+          for (var i = 0; i < items.length; i++)
+            _ConversationActionRow(
+              item: items[i],
+              showDivider: i != items.length - 1,
+              onTap: () => onSelected(items[i].value),
+            ),
+        ],
+      ),
+    );
+  }
+}
+
+class _ConversationActionRow extends StatefulWidget {
+  const _ConversationActionRow({
+    required this.item,
+    required this.showDivider,
+    required this.onTap,
+  });
+
+  final _ConversationActionItem item;
+  final bool showDivider;
+  final VoidCallback onTap;
+
+  @override
+  State<_ConversationActionRow> createState() => _ConversationActionRowState();
+}
+
+class _ConversationActionRowState extends State<_ConversationActionRow> {
+  bool _pressed = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final color = widget.item.destructive
+        ? AppColors.coral
+        : theme.colorScheme.onSurface;
+
+    return AnimatedScale(
+      duration: const Duration(milliseconds: 110),
+      scale: _pressed ? 0.985 : 1,
+      child: Material(
+        color: Colors.transparent,
+        child: InkWell(
+          onTap: () async {
+            await HapticFeedback.selectionClick();
+            widget.onTap();
+          },
+          onTapDown: (_) => setState(() => _pressed = true),
+          onTapCancel: () => setState(() => _pressed = false),
+          onTapUp: (_) => setState(() => _pressed = false),
+          child: Container(
+            height: 54,
+            padding: const EdgeInsets.symmetric(horizontal: 14),
+            decoration: BoxDecoration(
+              border: widget.showDivider
+                  ? Border(
+                      bottom: BorderSide(
+                        color: theme.colorScheme.outline.withValues(
+                          alpha: 0.32,
+                        ),
+                      ),
+                    )
+                  : null,
+            ),
+            child: Row(
+              children: [
+                Expanded(
+                  child: Text(
+                    widget.item.label,
+                    style: theme.textTheme.titleMedium?.copyWith(color: color),
+                  ),
+                ),
+                Icon(widget.item.icon, size: 20, color: color),
+              ],
+            ),
           ),
         ),
       ),

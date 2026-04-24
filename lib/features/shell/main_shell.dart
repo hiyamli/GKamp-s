@@ -41,6 +41,8 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
   int assignmentBadge = 0;
   int announcementBadge = 0;
   int avatarIndex = 0;
+  int _seenActiveAssignments = 0;
+  int _seenNewAnnouncements = 0;
 
   @override
   void initState() {
@@ -132,19 +134,39 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
     );
   }
 
-  void _refreshAllBadges() {
-    _refreshDmBadge();
-    assignmentBadge = appRepository.assignments
+  int _activeAssignmentCount() {
+    return appRepository.assignments
         .where((item) => !item.isCompleted && !item.isOverdue)
-        .length;
-    announcementBadge = appRepository.announcements
-        .where((item) => item.isNew)
         .length;
   }
 
+  int _newAnnouncementCount() {
+    return appRepository.announcements.where((item) => item.isNew).length;
+  }
+
+  void _refreshAllBadges() {
+    _refreshDmBadge();
+    final activeAssignments = _activeAssignmentCount();
+    final newAnnouncements = _newAnnouncementCount();
+    assignmentBadge = (activeAssignments - _seenActiveAssignments).clamp(
+      0,
+      999,
+    );
+    announcementBadge = (newAnnouncements - _seenNewAnnouncements).clamp(
+      0,
+      999,
+    );
+  }
+
   void _applyBadgeRules(int value) {
-    if (value == 3) assignmentBadge = 0;
-    if (value == 4) announcementBadge = 0;
+    if (value == 3) {
+      _seenActiveAssignments = _activeAssignmentCount();
+      assignmentBadge = 0;
+    }
+    if (value == 4) {
+      _seenNewAnnouncements = _newAnnouncementCount();
+      announcementBadge = 0;
+    }
   }
 
   void _onSelected(int value) {

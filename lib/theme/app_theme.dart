@@ -28,7 +28,7 @@ class AppTheme {
         onSurface: AppColors.textPrimary(isDark),
         surfaceContainerHighest: AppColors.strongGlass(isDark),
         onSurfaceVariant: AppColors.textSecondary(isDark),
-        outline: AppColors.line,
+        outline: isDark ? const Color(0x33536479) : AppColors.line,
         shadow: AppColors.shadow(isDark),
         scrim: Colors.black54,
         inverseSurface: AppColors.ink,

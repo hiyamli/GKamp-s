@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:typed_data';
 
 import 'package:flutter_dotenv/flutter_dotenv.dart';
@@ -6,6 +7,25 @@ import 'package:supabase_flutter/supabase_flutter.dart';
 
 import '../data/mock_data.dart';
 import '../models/mock_models.dart';
+
+class RealtimeTableEvent {
+  const RealtimeTableEvent({
+    required this.table,
+    required this.event,
+    required this.record,
+  });
+
+  final String table;
+  final PostgresChangeEvent event;
+  final Map<String, dynamic> record;
+}
+
+class MenuNotificationItem {
+  const MenuNotificationItem({required this.title, required this.menuDate});
+
+  final String title;
+  final DateTime menuDate;
+}
 
 class SupabaseService {
   static String _tblProfiles = 'profiles';
@@ -19,7 +39,12 @@ class SupabaseService {
   static String _tblMessages = 'messages';
   static String _tblUnreadCounts = 'unread_conversation_counts';
   static String? _tblHiddenConversations;
+  static String? _tblDevicePushTokens;
   static String _tblMenuItems = 'menu_items';
+
+  static bool _messagesHasTypeColumn = false;
+  static bool _messagesHasPayloadColumn = false;
+  static const String _legacyPollPrefix = '__poll_payload__:';
 
   static bool _tableNamesResolved = false;
   static RealtimeChannel? _conversationChannel;
@@ -28,6 +53,8 @@ class SupabaseService {
   static int _conversationReconnectAttempts = 0;
   static final StreamController<String> _conversationEventsController =
       StreamController<String>.broadcast();
+  static final StreamController<RealtimeTableEvent> _realtimeTableEvents =
+      StreamController<RealtimeTableEvent>.broadcast();
 
   static final Map<String, String> _groupIdByName = <String, String>{};
   static final Map<String, String> _studentIdByNumber = <String, String>{};
@@ -76,6 +103,9 @@ class SupabaseService {
   static Stream<String> get conversationEvents =>
       _conversationEventsController.stream;
 
+  static Stream<RealtimeTableEvent> get realtimeTableEvents =>
+      _realtimeTableEvents.stream;
+
   static bool get isAuthenticated => maybeClient?.auth.currentUser != null;
 
   static String? get currentUserId => maybeClient?.auth.currentUser?.id;
@@ -113,6 +143,8 @@ class SupabaseService {
     _inflightByKey.clear();
     _conversationLastFetchAt.clear();
     _hiddenConversationAtByGroupId.clear();
+    _messagesHasTypeColumn = false;
+    _messagesHasPayloadColumn = false;
   }
 
   static Future<StudentProfile?> fetchCurrentProfile() async {
@@ -400,6 +432,19 @@ class SupabaseService {
             callback: (payload) =>
                 _emitEventFromPayload(payload, _tblGroupMembers),
           )
+          .onPostgresChanges(
+            event: PostgresChangeEvent.all,
+            schema: 'public',
+            table: _tblAnnouncements,
+            callback: (payload) =>
+                _emitEventFromPayload(payload, _tblAnnouncements),
+          )
+          .onPostgresChanges(
+            event: PostgresChangeEvent.all,
+            schema: 'public',
+            table: _tblMenuItems,
+            callback: (payload) => _emitEventFromPayload(payload, _tblMenuItems),
+          )
           .subscribe((status, [error]) {
             _handleConversationRealtimeStatus(status: status, error: error);
           });
@@ -470,6 +515,21 @@ class SupabaseService {
     if (record is! Map) {
       _invalidateConversationCaches();
       _conversationEventsController.add('*');
+      return;
+    }
+
+    _realtimeTableEvents.add(
+      RealtimeTableEvent(
+        table: table,
+        event: payload.eventType,
+        record: <String, dynamic>{
+          for (final entry in record.entries)
+            entry.key.toString(): entry.value,
+        },
+      ),
+    );
+
+    if (table == _tblAnnouncements || table == _tblMenuItems) {
       return;
     }
 
@@ -1017,9 +1077,7 @@ class SupabaseService {
 
     final messageRows = await client
         .from(_tblMessages)
-        .select(
-          'id, sender_profile_id, message, time_label, is_me, reply_to, attachment, is_system, created_at',
-        )
+        .select(_messageSelectColumns())
         .eq('group_id', groupId)
         .order('created_at', ascending: true);
 
@@ -1074,20 +1132,11 @@ class SupabaseService {
               ((row['sender_profile_id'] as String?) == currentUserId
                   ? MockData.student.name
                   : 'Öğrenci');
-          return ChatMessage(
-            id: row['id'] as String?,
-            senderProfileId: row['sender_profile_id'] as String?,
+          return _chatMessageFromRow(
+            row,
+            senderName: senderName,
             senderAvatarPath:
                 senderAvatarById[row['sender_profile_id'] as String? ?? ''],
-            sender: senderName,
-            message: (row['message'] as String?) ?? '',
-            time: _formatTime(row['time_label'] as String?),
-            isMe: (row['sender_profile_id'] as String?) == currentUserId,
-            replyTo: row['reply_to'] as String?,
-            attachment: row['attachment'] as String?,
-            isSystem: (row['is_system'] as bool?) ?? false,
-            createdAt: DateTime.tryParse((row['created_at'] as String?) ?? ''),
-            sendStatus: ChatSendStatus.sent,
           );
         })
         .where((message) {
@@ -1101,7 +1150,7 @@ class SupabaseService {
 
     MockData.conversationMessages[groupName] = messages;
     MockData.conversationLastMessage[groupName] = messages.isNotEmpty
-        ? messages.last.message
+        ? _conversationPreviewText(messages.last)
         : 'Henüz mesaj yok';
     if (messages.isNotEmpty && messageRows.isNotEmpty) {
       final createdAt = DateTime.tryParse(
@@ -1604,6 +1653,8 @@ class SupabaseService {
     required String message,
     String? replyTo,
     String? attachment,
+    String messageType = 'text',
+    Map<String, dynamic>? payload,
   }) async {
     await _ensureTableNamesResolved();
     if (!isAuthenticated) return;
@@ -1623,7 +1674,8 @@ class SupabaseService {
       throw Exception('Bu konuşma artık aktif değil.');
     }
 
-    await client.from(_tblMessages).insert({
+    final effectiveType = messageType.trim().isEmpty ? 'text' : messageType;
+    final row = <String, dynamic>{
       'group_id': groupId,
       'sender_profile_id': userId,
       'message': message,
@@ -1632,7 +1684,19 @@ class SupabaseService {
       'reply_to': replyTo,
       'attachment': attachment,
       'is_system': false,
-    });
+    };
+
+    if (_messagesHasTypeColumn && _messagesHasPayloadColumn) {
+      row['message_type'] = effectiveType;
+      row['payload_json'] = payload;
+      if (effectiveType == 'poll' && message.trim().isEmpty) {
+        row['message'] = '';
+      }
+    } else if (effectiveType == 'poll' && payload != null) {
+      row['message'] = _encodeLegacyPollPayload(payload);
+    }
+
+    await client.from(_tblMessages).insert(row);
 
     await _loadMessagesAndUnreadCounts();
     _conversationEventsController.add(groupName);
@@ -1648,6 +1712,159 @@ class SupabaseService {
       message: message,
       attachment: attachment,
     );
+  }
+
+  static String? resolveGroupNameById(String? groupId) {
+    if (groupId == null || groupId.isEmpty) return null;
+    return _groupNameById(groupId);
+  }
+
+  static Future<List<MenuNotificationItem>> fetchUpcomingMenuItems({
+    int limit = 7,
+  }) async {
+    await _ensureTableNamesResolved();
+    if (!isAuthenticated) return const <MenuNotificationItem>[];
+    final rows = await client
+        .from(_tblMenuItems)
+        .select('title, menu_date')
+        .order('menu_date', ascending: true)
+        .limit(limit);
+    final now = DateTime.now();
+    final items = <MenuNotificationItem>[];
+    for (final row in rows) {
+      final title = ((row['title'] as String?) ?? '').trim();
+      if (title.isEmpty) continue;
+      final parsed = DateTime.tryParse((row['menu_date'] as String?) ?? '');
+      if (parsed == null) continue;
+      final local = parsed.toLocal();
+      if (local.add(const Duration(days: 1)).isBefore(now)) continue;
+      items.add(MenuNotificationItem(title: title, menuDate: local));
+    }
+    return items;
+  }
+
+  static Future<void> upsertDevicePushToken({
+    required String token,
+    required String platform,
+    required bool enabled,
+  }) async {
+    await _ensureTableNamesResolved();
+    if (!isAuthenticated) return;
+    final table = _tblDevicePushTokens;
+    if (table == null) return;
+
+    final userId = currentUserId!;
+    final nowIso = DateTime.now().toUtc().toIso8601String();
+    final payload = <String, dynamic>{
+      'profile_id': userId,
+      'device_token': token,
+      'platform': platform,
+      'enabled': enabled,
+      'last_seen_at': nowIso,
+      'updated_at': nowIso,
+    };
+    try {
+      await client
+          .from(table)
+          .upsert(payload, onConflict: 'profile_id,device_token');
+    } catch (_) {
+      try {
+        await client.from(table).upsert(payload, onConflict: 'device_token');
+      } catch (_) {
+        // Keep app flow even if push-token table/policy is unavailable.
+      }
+    }
+  }
+
+  static Future<void> disableDevicePushTokensForCurrentUser() async {
+    await _ensureTableNamesResolved();
+    if (!isAuthenticated) return;
+    final table = _tblDevicePushTokens;
+    final userId = currentUserId;
+    if (table == null || userId == null) return;
+    try {
+      await client.from(table).update({
+        'enabled': false,
+        'updated_at': DateTime.now().toUtc().toIso8601String(),
+      }).eq('profile_id', userId);
+    } catch (_) {
+      // Ignore token-disable failures.
+    }
+  }
+
+  static Future<void> votePollOption({
+    required String groupName,
+    required String messageId,
+    required String optionId,
+  }) async {
+    await _ensureTableNamesResolved();
+    if (!isAuthenticated) return;
+    final userId = currentUserId;
+    if (userId == null || userId.isEmpty) return;
+
+    final selectedColumns = _messagesHasTypeColumn && _messagesHasPayloadColumn
+        ? 'id, message, message_type, payload_json'
+        : 'id, message';
+    final row = await client
+        .from(_tblMessages)
+        .select(selectedColumns)
+        .eq('id', messageId)
+        .limit(1)
+        .maybeSingle();
+    if (row == null) {
+      throw Exception('Anket mesajı bulunamadı.');
+    }
+
+    final decoded = _decodeMessageFields(row);
+    if (decoded.type != 'poll' || decoded.payload == null) {
+      throw Exception('Bu mesaj bir anket değil.');
+    }
+
+    final payload = Map<String, dynamic>.from(decoded.payload!);
+    final optionsRaw = payload['options'];
+    if (optionsRaw is! List) {
+      throw Exception('Anket seçenekleri okunamadı.');
+    }
+
+    var targetFound = false;
+    final updatedOptions = <Map<String, dynamic>>[];
+    for (final item in optionsRaw) {
+      if (item is! Map) continue;
+      final option = Map<String, dynamic>.from(item.cast<String, dynamic>());
+      final id = (option['id'] as String?) ?? '';
+      final voters = ((option['voters'] as List?) ?? const <dynamic>[])
+          .whereType<String>()
+          .toSet();
+      voters.remove(userId);
+      if (id == optionId) {
+        targetFound = true;
+        voters.add(userId);
+      }
+      option['voters'] = voters.toList(growable: false);
+      updatedOptions.add(option);
+    }
+
+    if (!targetFound) {
+      throw Exception('Seçilen anket seçeneği bulunamadı.');
+    }
+
+    payload['options'] = updatedOptions;
+
+    if (_messagesHasTypeColumn && _messagesHasPayloadColumn) {
+      await client.from(_tblMessages).update({
+        'message': '',
+        'message_type': 'poll',
+        'payload_json': payload,
+      }).eq('id', messageId);
+    } else {
+      await client
+          .from(_tblMessages)
+          .update({'message': _encodeLegacyPollPayload(payload)})
+          .eq('id', messageId);
+    }
+
+    await _loadMessagesAndUnreadCounts();
+    _conversationEventsController.add(groupName);
   }
 
   static Future<void> createDirectMessage({
@@ -1974,6 +2191,7 @@ class SupabaseService {
         ects: (course?['ects'] as String?) ?? '-',
         examSummary: (row['exam_summary'] as String?) ?? '-',
         letter: (row['letter'] as String?) ?? '-',
+        startsAt: DateTime.tryParse((row['starts_at'] as String?) ?? ''),
       );
     }).toList();
 
@@ -2016,6 +2234,7 @@ class SupabaseService {
         submissionNote: row['submission_note'] as String?,
         isCompleted: isCompleted,
         isOverdue: isOverdue,
+        deadlineAt: DateTime.tryParse(deadlineRaw ?? ''),
       );
     }).toList();
 
@@ -2036,6 +2255,7 @@ class SupabaseService {
         scope: scopeTypeFromString((row['scope'] as String?) ?? 'universite'),
         date: _timeAgo(published),
         isNew: (row['is_new'] as bool?) ?? false,
+        publishedAt: DateTime.tryParse((published ?? '').trim()),
       );
     }).toList();
 
@@ -2054,6 +2274,9 @@ class SupabaseService {
             title: (row['title'] as String?) ?? 'Takvim Etkinliği',
             range: (row['range_label'] as String?) ?? '-',
             color: colorFromJson(row['color'] ?? '#31A8AD'),
+            startsAt: DateTime.tryParse((row['starts_at'] as String?) ?? ''),
+            endsAt: DateTime.tryParse((row['ends_at'] as String?) ?? ''),
+            eventType: (row['event_type'] as String?)?.trim(),
           ),
         )
         .toList();
@@ -2271,9 +2494,7 @@ class SupabaseService {
 
     final messageRows = await client
         .from(_tblMessages)
-        .select(
-          'id, group_id, sender_profile_id, message, time_label, is_me, reply_to, attachment, is_system, created_at',
-        )
+        .select(_messageSelectColumns())
         .inFilter('group_id', groupIds)
         .order('created_at', ascending: true);
 
@@ -2317,20 +2538,11 @@ class SupabaseService {
               ? MockData.student.name
               : 'Öğrenci');
 
-      final message = ChatMessage(
-        id: row['id'] as String?,
-        senderProfileId: row['sender_profile_id'] as String?,
+      final message = _chatMessageFromRow(
+        row,
+        senderName: senderName,
         senderAvatarPath:
             senderAvatarById[row['sender_profile_id'] as String? ?? ''],
-        sender: senderName,
-        message: (row['message'] as String?) ?? '',
-        time: _formatTime(row['time_label'] as String?),
-        isMe: (row['sender_profile_id'] as String?) == currentUserId,
-        replyTo: row['reply_to'] as String?,
-        attachment: row['attachment'] as String?,
-        isSystem: (row['is_system'] as bool?) ?? false,
-        createdAt: DateTime.tryParse((row['created_at'] as String?) ?? ''),
-        sendStatus: ChatSendStatus.sent,
       );
 
       final hiddenMessageIds =
@@ -2345,7 +2557,7 @@ class SupabaseService {
       messagesByGroup
           .putIfAbsent(groupName, () => <ChatMessage>[])
           .add(message);
-      lastMessageByGroup[groupName] = message.message;
+      lastMessageByGroup[groupName] = _conversationPreviewText(message);
 
       final createdAt = DateTime.tryParse(row['created_at'] as String? ?? '');
       if (createdAt != null) {
@@ -2363,7 +2575,7 @@ class SupabaseService {
     for (final entry in MockData.leftConversationMessages.entries) {
       messagesByGroup[entry.key] = List<ChatMessage>.from(entry.value);
       if (entry.value.isNotEmpty) {
-        lastMessageByGroup[entry.key] = entry.value.last.message;
+        lastMessageByGroup[entry.key] = _conversationPreviewText(entry.value.last);
         final createdAt = entry.value.last.createdAt;
         if (createdAt != null) {
           lastActivityByGroup[entry.key] = createdAt.millisecondsSinceEpoch;
@@ -2485,8 +2697,9 @@ class SupabaseService {
     } catch (_) {
       // If table/policy is missing, keep in-memory fallback behavior.
       _tblHiddenConversations = null;
-      _hiddenConversationAtByGroupId.clear();
-    }
+    _hiddenConversationAtByGroupId.clear();
+    _tblDevicePushTokens = null;
+  }
   }
 
   static Future<void> _removePersistedHiddenConversations(
@@ -2558,6 +2771,86 @@ class SupabaseService {
     return '${diff.inDays} gün';
   }
 
+  static String _messageSelectColumns() {
+    final base =
+        'id, group_id, sender_profile_id, message, time_label, is_me, reply_to, attachment, is_system, created_at';
+    if (_messagesHasTypeColumn && _messagesHasPayloadColumn) {
+      return '$base, message_type, payload_json';
+    }
+    return base;
+  }
+
+  static ({String text, String type, Map<String, dynamic>? payload})
+  _decodeMessageFields(Map<String, dynamic> row) {
+    var text = (row['message'] as String?) ?? '';
+    var type = 'text';
+    Map<String, dynamic>? payload;
+
+    if (_messagesHasTypeColumn && _messagesHasPayloadColumn) {
+      final rawType = (row['message_type'] as String?)?.trim();
+      if (rawType != null && rawType.isNotEmpty) type = rawType;
+      payload = (row['payload_json'] as Map?)?.cast<String, dynamic>();
+      return (text: text, type: type, payload: payload);
+    }
+
+    if (text.startsWith(_legacyPollPrefix)) {
+      final encoded = text.substring(_legacyPollPrefix.length);
+      try {
+        final decoded = jsonDecode(encoded);
+        if (decoded is Map<String, dynamic>) {
+          payload = decoded;
+          type = 'poll';
+          text = '';
+        } else if (decoded is Map) {
+          payload = decoded.cast<String, dynamic>();
+          type = 'poll';
+          text = '';
+        }
+      } catch (_) {
+        // Keep legacy text fallback.
+      }
+    }
+
+    return (text: text, type: type, payload: payload);
+  }
+
+  static String _encodeLegacyPollPayload(Map<String, dynamic> payload) {
+    return '$_legacyPollPrefix${jsonEncode(payload)}';
+  }
+
+  static String _conversationPreviewText(ChatMessage message) {
+    if (message.messageType == 'poll') {
+      final question = (message.payload?['question'] as String?)?.trim() ?? '';
+      if (question.isNotEmpty) return 'Anket: $question';
+      return 'Anket';
+    }
+    return message.message.isEmpty ? 'Ek dosya' : message.message;
+  }
+
+  static ChatMessage _chatMessageFromRow(
+    Map<String, dynamic> row, {
+    required String senderName,
+    required String? senderAvatarPath,
+  }) {
+    final decoded = _decodeMessageFields(row);
+    return ChatMessage(
+      id: row['id'] as String?,
+      senderProfileId: row['sender_profile_id'] as String?,
+      senderAvatarPath: senderAvatarPath,
+      sender: senderName,
+      message: decoded.text,
+      time: _formatTime(row['time_label'] as String?),
+      isMe: (row['sender_profile_id'] as String?) == currentUserId,
+      replyTo: row['reply_to'] as String?,
+      attachment: row['attachment'] as String?,
+      messageType: decoded.type,
+      payload: decoded.payload,
+      isSystem: (row['is_system'] as bool?) ?? false,
+      createdAt: DateTime.tryParse((row['created_at'] as String?) ?? ''),
+      sendStatus: ChatSendStatus.sent,
+    );
+  }
+
   static Future<void> _ensureTableNamesResolved() async {
     if (_tableNamesResolved) return;
 
@@ -2586,10 +2879,37 @@ class SupabaseService {
     _tblHiddenConversations = await _pickExistingOptionalTable(
       'hidden_conversations',
       'gizlenen_konusmalar',
+      probeColumn: 'group_id',
+    );
+    _tblDevicePushTokens = await _pickExistingOptionalTable(
+      'device_push_tokens',
+      'cihaz_push_tokenlari',
+      probeColumn: 'device_token',
     );
     _tblMenuItems = await _pickExistingTable('menu_items', 'menu_ogeleri');
+    await _detectMessageExtendedColumns();
 
     _tableNamesResolved = true;
+  }
+
+  static Future<void> _detectMessageExtendedColumns() async {
+    _messagesHasTypeColumn = false;
+    _messagesHasPayloadColumn = false;
+    try {
+      final rows = await client
+          .from('information_schema.columns')
+          .select('column_name')
+          .eq('table_schema', 'public')
+          .eq('table_name', _tblMessages)
+          .inFilter('column_name', <String>['message_type', 'payload_json']);
+      for (final row in rows) {
+        final name = (row['column_name'] as String?)?.trim();
+        if (name == 'message_type') _messagesHasTypeColumn = true;
+        if (name == 'payload_json') _messagesHasPayloadColumn = true;
+      }
+    } catch (_) {
+      // Keep legacy message format if schema metadata is unavailable.
+    }
   }
 
   static Future<String> _pickExistingTable(
@@ -2607,13 +2927,14 @@ class SupabaseService {
   static Future<String?> _pickExistingOptionalTable(
     String preferred,
     String fallback,
+    {required String probeColumn}
   ) async {
     try {
-      await client.from(preferred).select('group_id').limit(1);
+      await client.from(preferred).select(probeColumn).limit(1);
       return preferred;
     } catch (_) {
       try {
-        await client.from(fallback).select('group_id').limit(1);
+        await client.from(fallback).select(probeColumn).limit(1);
         return fallback;
       } catch (_) {
         return null;

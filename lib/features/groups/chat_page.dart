@@ -1,13 +1,21 @@
 import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+import 'dart:ui';
 
+import 'package:app_settings/app_settings.dart';
+import 'package:camera/camera.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/cupertino.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
-import 'package:image_picker/image_picker.dart';
+import 'package:open_filex/open_filex.dart';
+import 'package:photo_manager/photo_manager.dart';
 
 import '../../core/data/repository_provider.dart';
+import '../../core/media/media_cache_service.dart';
 import '../../core/models/mock_models.dart';
+import '../../core/notifications/active_conversation_service.dart';
 import '../../core/supabase/supabase_service.dart';
 import '../../theme/colors.dart';
 import '../../widgets/campus_scaffold.dart';
@@ -28,15 +36,47 @@ class ChatPage extends StatefulWidget {
 
 class _ChatPageState extends State<ChatPage> {
   final TextEditingController messageController = TextEditingController();
+  final FocusNode _composerFocusNode = FocusNode();
   final ScrollController scrollController = ScrollController();
   late List<ChatMessage> messages;
-  final ImagePicker _imagePicker = ImagePicker();
   StreamSubscription<String>? _conversationSubscription;
   String? replyTo;
   String? pendingAttachment;
   int? pendingAttachmentBytes;
   bool _showJumpToBottom = false;
+  bool _showAttachmentTray = false;
   bool? _lastOutgoingReadByPeer;
+  final Map<String, String> _messageReactions = <String, String>{};
+  final Set<String> _pollVoteInFlight = <String>{};
+
+  List<String> _conversationImageAttachments() {
+    final seen = <String>{};
+    final images = <String>[];
+    for (final message in messages) {
+      final raw = message.attachment;
+      if (raw == null || !_isImageAttachment(raw)) continue;
+      if (seen.add(raw)) {
+        images.add(raw);
+      }
+    }
+    return images;
+  }
+
+  String _messageReactionKey(ChatMessage message) {
+    return message.id ??
+        message.localTempId ??
+        [
+          message.senderProfileId ?? '',
+          message.sender,
+          message.message,
+          message.attachment ?? '',
+          message.createdAt?.toIso8601String() ?? message.time,
+        ].join('|');
+  }
+
+  String? _reactionFor(ChatMessage message) {
+    return _messageReactions[_messageReactionKey(message)];
+  }
 
   GroupItem get _currentGroup {
     for (final group in appRepository.groups) {
@@ -50,7 +90,9 @@ class _ChatPageState extends State<ChatPage> {
   @override
   void initState() {
     super.initState();
+    ActiveConversationService.setActive(widget.group.name);
     _reloadMessagesFromRepository();
+    unawaited(_prefetchConversationAttachments());
     scrollController.addListener(_onScroll);
     unawaited(_bindRealtime());
     unawaited(_refreshFromDatabase(force: true));
@@ -86,8 +128,25 @@ class _ChatPageState extends State<ChatPage> {
       _reloadMessagesFromRepository();
       _lastOutgoingReadByPeer = readByPeer;
     });
+    unawaited(_prefetchConversationAttachments());
     if (!keepScrollPosition || wasNearBottom) {
       WidgetsBinding.instance.addPostFrameCallback((_) => _scrollToBottom());
+    }
+  }
+
+  Future<void> _prefetchConversationAttachments() async {
+    await MediaCacheService.prefetchAttachments(messages, maxCount: 12);
+  }
+
+  Future<void> _openAttachment(String attachmentRef) async {
+    try {
+      final file = await MediaCacheService.ensureLocal(attachmentRef);
+      await OpenFilex.open(file.path);
+    } catch (error) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(SnackBar(content: Text('Dosya açılamadı: $error')));
     }
   }
 
@@ -116,6 +175,8 @@ class _ChatPageState extends State<ChatPage> {
         message.senderAvatarPath ?? '',
         message.sender,
         message.message,
+        message.messageType,
+        jsonEncode(message.payload ?? const <String, dynamic>{}),
         message.replyTo ?? '',
         message.attachment ?? '',
         message.isMe ? '1' : '0',
@@ -132,8 +193,13 @@ class _ChatPageState extends State<ChatPage> {
 
   @override
   void dispose() {
+    if (ActiveConversationService.activeConversationName.value ==
+        widget.group.name) {
+      ActiveConversationService.setActive(null);
+    }
     _conversationSubscription?.cancel();
     scrollController.removeListener(_onScroll);
+    _composerFocusNode.dispose();
     messageController.dispose();
     scrollController.dispose();
     super.dispose();
@@ -203,6 +269,7 @@ class _ChatPageState extends State<ChatPage> {
       setState(() {
         pendingAttachment = uploadedPath;
         pendingAttachmentBytes = bytes.length;
+        _showAttachmentTray = false;
       });
     } catch (error) {
       if (!mounted) return;
@@ -212,32 +279,89 @@ class _ChatPageState extends State<ChatPage> {
     }
   }
 
-  Future<void> _pickImageAttachment() async {
+  Future<void> _uploadAndStageAttachment({
+    required Uint8List bytes,
+    required String fileName,
+    required bool isImage,
+  }) async {
+    final uploadedPath = await SupabaseService.uploadChatAttachment(
+      bytes: bytes,
+      fileName: fileName,
+      isImage: isImage,
+    );
+
+    if (!mounted) return;
+    setState(() {
+      pendingAttachment = uploadedPath;
+      pendingAttachmentBytes = bytes.length;
+      _showAttachmentTray = false;
+    });
+  }
+
+  Future<void> _pickMediaAttachment() async {
     if (_isReadOnlyConversation) return;
     try {
-      final picked = await _imagePicker.pickImage(
-        source: ImageSource.gallery,
-        imageQuality: 85,
+      final result = await FilePicker.platform.pickFiles(
+        allowMultiple: false,
+        withData: true,
+        type: FileType.media,
       );
-      if (picked == null) return;
-      final bytes = await picked.readAsBytes();
-      final uploadedPath = await SupabaseService.uploadChatAttachment(
-        bytes: bytes,
-        fileName: picked.name,
-        isImage: true,
+      final file = result?.files.firstOrNull;
+      if (file == null || file.bytes == null) return;
+      final ext = (file.extension ?? '').toLowerCase();
+      final isImage = <String>{
+        'jpg',
+        'jpeg',
+        'png',
+        'webp',
+        'heic',
+        'heif',
+        'gif',
+      }.contains(ext);
+      await _uploadAndStageAttachment(
+        bytes: file.bytes!,
+        fileName: file.name,
+        isImage: isImage,
       );
-
-      if (!mounted) return;
-      setState(() {
-        pendingAttachment = uploadedPath;
-        pendingAttachmentBytes = bytes.length;
-      });
     } catch (error) {
       if (!mounted) return;
       ScaffoldMessenger.of(
         context,
-      ).showSnackBar(SnackBar(content: Text('Fotoğraf eklenemedi: $error')));
+      ).showSnackBar(SnackBar(content: Text('Medya eklenemedi: $error')));
     }
+  }
+
+  Future<void> _openCustomCamera() async {
+    if (_isReadOnlyConversation) return;
+    final capture = await Navigator.of(context).push<_CapturedMediaResult>(
+      MaterialPageRoute(builder: (_) => const _ChatCameraPage()),
+    );
+    if (capture == null) return;
+    try {
+      final bytes = await capture.file.readAsBytes();
+      await _uploadAndStageAttachment(
+        bytes: bytes,
+        fileName: capture.file.path.split('/').last,
+        isImage: capture.type == _CapturedMediaType.image,
+      );
+    } catch (error) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(SnackBar(content: Text('Kamera dosyası işlenemedi: $error')));
+    }
+  }
+
+  Future<void> _onPlusTapped() async {
+    if (_isReadOnlyConversation) return;
+    final hadKeyboard = MediaQuery.of(context).viewInsets.bottom > 0 ||
+        _composerFocusNode.hasFocus;
+    _composerFocusNode.unfocus();
+    if (hadKeyboard) {
+      await Future<void>.delayed(const Duration(milliseconds: 110));
+    }
+    if (!mounted) return;
+    setState(() => _showAttachmentTray = !_showAttachmentTray);
   }
 
   Future<void> _openDetails() async {
@@ -299,12 +423,119 @@ class _ChatPageState extends State<ChatPage> {
     }
   }
 
+  Future<void> _openImageViewer(String initialAttachment) async {
+    final images = _conversationImageAttachments();
+    if (images.isEmpty) return;
+    final initialIndex = images.indexOf(initialAttachment);
+    if (initialIndex < 0) return;
+
+    await Navigator.of(context).push(
+      MaterialPageRoute(
+        builder: (_) => _ChatImageViewerPage(
+          imageAttachments: images,
+          initialIndex: initialIndex,
+        ),
+      ),
+    );
+  }
+
   void _searchMessages() {
     showModalBottomSheet<void>(
       context: context,
       isScrollControlled: true,
       builder: (context) => _MessageSearchSheet(messages: messages),
     );
+  }
+
+  Future<void> _openPollComposer() async {
+    if (_isReadOnlyConversation) return;
+    final draft = await showModalBottomSheet<_PollDraft>(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: Colors.transparent,
+      builder: (context) => const _PollComposerSheet(),
+    );
+    if (draft == null) return;
+    await _sendPollMessage(draft);
+  }
+
+  Future<void> _sendPollMessage(_PollDraft draft) async {
+    final payload = draft.toPayload();
+    final localTempId = DateTime.now().microsecondsSinceEpoch.toString();
+    final optimistic = ChatMessage(
+      localTempId: localTempId,
+      senderProfileId: SupabaseService.currentUserId,
+      senderAvatarPath: appRepository.student.avatarPath,
+      sender: appRepository.student.name,
+      message: '',
+      time: TimeOfDay.now().format(context),
+      isMe: true,
+      messageType: 'poll',
+      payload: payload,
+      createdAt: DateTime.now(),
+      sendStatus: ChatSendStatus.sending,
+    );
+
+    setState(() {
+      messages = [...messages, optimistic];
+      _showAttachmentTray = false;
+      if (widget.group.isDirect) {
+        _lastOutgoingReadByPeer = false;
+      }
+    });
+    WidgetsBinding.instance.addPostFrameCallback((_) => _scrollToBottom());
+
+    try {
+      await SupabaseService.sendMessage(
+        groupName: widget.group.name,
+        message: '',
+        messageType: 'poll',
+        payload: payload,
+      );
+      if (!mounted) return;
+      setState(_reloadMessagesFromRepository);
+      WidgetsBinding.instance.addPostFrameCallback((_) => _scrollToBottom());
+    } catch (error) {
+      if (!mounted) return;
+      final failedIndex = messages.lastIndexWhere(
+        (item) => item.localTempId == localTempId,
+      );
+      if (failedIndex != -1) {
+        setState(() {
+          messages[failedIndex] = messages[failedIndex].copyWith(
+            sendStatus: ChatSendStatus.failed,
+          );
+        });
+      }
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Anket gönderilemedi. Tekrar deneyin. $error')),
+      );
+    }
+  }
+
+  Future<void> _votePoll(ChatMessage message, String optionId) async {
+    final id = message.id;
+    if (id == null || id.isEmpty) return;
+    if (_pollVoteInFlight.contains(id)) return;
+    setState(() => _pollVoteInFlight.add(id));
+    try {
+      await SupabaseService.votePollOption(
+        groupName: widget.group.name,
+        messageId: id,
+        optionId: optionId,
+      );
+      if (!mounted) return;
+      setState(_reloadMessagesFromRepository);
+    } catch (error) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(SnackBar(content: Text('Anket oyu kaydedilemedi: $error')));
+    } finally {
+      if (mounted) {
+        setState(() => _pollVoteInFlight.remove(id));
+      }
+    }
   }
 
   Future<void> _sendMessage() async {
@@ -395,6 +626,8 @@ class _ChatPageState extends State<ChatPage> {
         message: failed.message,
         replyTo: failed.replyTo,
         attachment: failed.attachment,
+        messageType: failed.messageType,
+        payload: failed.payload,
       );
       if (!mounted) return;
       setState(_reloadMessagesFromRepository);
@@ -408,36 +641,20 @@ class _ChatPageState extends State<ChatPage> {
   }
 
   Future<void> _showMessageActions(
-    LongPressStartDetails details,
     ChatMessage message,
+    LongPressStartDetails details,
   ) async {
-    final menuItems = <PopupMenuEntry<String>>[
-      const PopupMenuItem(value: 'reply', child: Text('Mesaj Cevapla')),
-      const PopupMenuItem(value: 'forward', child: Text('Mesaj İlet')),
-      const PopupMenuItem(value: 'copy', child: Text('Kopyala')),
-      const PopupMenuItem(value: 'delete', child: Text('Mesajı Sil')),
-      if (message.sendStatus == ChatSendStatus.failed)
-        const PopupMenuItem(value: 'retry', child: Text('Tekrar Gönder')),
-    ];
-
-    final selected = await showMenu<String>(
-      context: context,
-      position: RelativeRect.fromLTRB(
-        details.globalPosition.dx,
-        details.globalPosition.dy - 64,
-        details.globalPosition.dx,
-        details.globalPosition.dy,
-      ),
-      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(22)),
-      color: Colors.white.withValues(alpha: 0.98),
-      items: menuItems,
-    );
+    await HapticFeedback.mediumImpact();
+    final selected = await _showMessageFocusOverlay(message, details);
+    if (!mounted || selected == null) return;
 
     if (selected == 'reply') {
       setState(() => replyTo = message.message);
+      return;
     }
-    if (selected == 'forward' && mounted) {
+    if (selected == 'forward') {
       await _showForwardSheet(message);
+      return;
     }
     if (selected == 'copy') {
       await Clipboard.setData(ClipboardData(text: message.message));
@@ -445,13 +662,199 @@ class _ChatPageState extends State<ChatPage> {
       ScaffoldMessenger.of(
         context,
       ).showSnackBar(const SnackBar(content: Text('Mesaj kopyalandı.')));
+      return;
     }
     if (selected == 'retry') {
       await _retryFailedMessage(message);
+      return;
     }
     if (selected == 'delete') {
       await _showDeleteMessageActions(message);
+      return;
     }
+
+    if (selected.startsWith('react:')) {
+      final reaction = selected.split(':').last;
+      setState(() {
+        _messageReactions[_messageReactionKey(message)] = reaction;
+      });
+      return;
+    }
+    if (selected == 'reaction:remove') {
+      setState(() {
+        _messageReactions.remove(_messageReactionKey(message));
+      });
+    }
+  }
+
+  double _estimateOverlayBubbleHeight(ChatMessage message) {
+    var height = 54.0;
+    if (message.replyTo != null) {
+      height += 42;
+    }
+    if (message.attachment != null) {
+      height += _isImageAttachment(message.attachment!) ? 236 : 52;
+    }
+    final text = message.message.trim();
+    if (text.isNotEmpty) {
+      final estimatedLines = ((text.length / 30).ceil()).clamp(1, 8);
+      height += estimatedLines * 18.0;
+    }
+    if (message.sendStatus == ChatSendStatus.failed) {
+      height += 20;
+    }
+    return height.clamp(72.0, 360.0);
+  }
+
+  Future<String?> _showMessageFocusOverlay(
+    ChatMessage message,
+    LongPressStartDetails details,
+  ) {
+    final currentReaction = _reactionFor(message);
+    const reactions = <String>['👍', '❤️', '😂', '😮', '😢', '🙏'];
+
+    return showGeneralDialog<String>(
+      context: context,
+      barrierDismissible: true,
+      barrierLabel: 'Mesaj işlemleri',
+      barrierColor: Colors.transparent,
+      transitionDuration: const Duration(milliseconds: 180),
+      transitionBuilder: (context, animation, _, child) {
+        final curved = CurvedAnimation(
+          parent: animation,
+          curve: Curves.easeOut,
+        );
+        return FadeTransition(
+          opacity: curved,
+          child: SlideTransition(
+            position: Tween<Offset>(
+              begin: const Offset(0, 0.02),
+              end: Offset.zero,
+            ).animate(curved),
+            child: ScaleTransition(
+              scale: Tween<double>(begin: 0.965, end: 1).animate(curved),
+              child: child,
+            ),
+          ),
+        );
+      },
+      pageBuilder: (context, _, __) {
+        final theme = Theme.of(context);
+        final isDark = theme.brightness == Brightness.dark;
+        final media = MediaQuery.of(context);
+        final bubbleWidth = (media.size.width - 32)
+            .clamp(260.0, 360.0)
+            .toDouble();
+        final bubbleHeight = _estimateOverlayBubbleHeight(message);
+        const reactionBarHeight = 52.0;
+        const verticalGap = 6.0;
+        final actionCount = message.sendStatus == ChatSendStatus.failed ? 5 : 4;
+        final actionHeight = actionCount * 54.0;
+        final safeTop = media.padding.top + 6;
+        final safeBottom = media.size.height - media.padding.bottom - 6;
+        final leftInset = message.isMe
+            ? (media.size.width - bubbleWidth - 16)
+            : 16.0;
+        final minBubbleTop = safeTop + reactionBarHeight + verticalGap;
+        final maxBubbleTop =
+            safeBottom - actionHeight - verticalGap - bubbleHeight;
+        final preferredBubbleTop =
+            details.globalPosition.dy - (bubbleHeight * 0.55);
+        final bubbleTop = (maxBubbleTop < minBubbleTop)
+            ? minBubbleTop
+            : preferredBubbleTop.clamp(minBubbleTop, maxBubbleTop);
+        final actionTop = bubbleTop + bubbleHeight + verticalGap;
+
+        return Material(
+          color: Colors.transparent,
+          child: Stack(
+            children: [
+              Positioned.fill(
+                child: GestureDetector(
+                  behavior: HitTestBehavior.opaque,
+                  onTap: () => Navigator.of(context).pop(),
+                  child: BackdropFilter(
+                    filter: ImageFilter.blur(sigmaX: 10, sigmaY: 10),
+                    child: Container(
+                      color: Colors.black.withValues(
+                        alpha: isDark ? 0.34 : 0.22,
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+              Positioned(
+                left: leftInset,
+                top: bubbleTop - reactionBarHeight - verticalGap,
+                child: _OverlayReactionBar(
+                  reactions: reactions,
+                  currentReaction: currentReaction,
+                  onSelected: (value) =>
+                      Navigator.of(context).pop('react:$value'),
+                  onRemove: currentReaction == null
+                      ? null
+                      : () => Navigator.of(context).pop('reaction:remove'),
+                ),
+              ),
+              Positioned(
+                left: leftInset,
+                top: bubbleTop,
+                child: ConstrainedBox(
+                  constraints: BoxConstraints(maxWidth: bubbleWidth),
+                  child: _MessageBubble(
+                    message: message,
+                    showSenderName: false,
+                    showSenderAvatar: false,
+                    reserveAvatarSpace: false,
+                    isReadByPeer: false,
+                    reaction: _reactionFor(message),
+                    onImageTap: null,
+                    onAttachmentTap: null,
+                  ),
+                ),
+              ),
+              Positioned(
+                left: leftInset,
+                top: actionTop,
+                child: _OverlayActionSheet(
+                  width: bubbleWidth,
+                  items: [
+                    _OverlayActionItem(
+                      label: 'Yanıtla',
+                      icon: CupertinoIcons.reply,
+                      value: 'reply',
+                    ),
+                    _OverlayActionItem(
+                      label: 'İlet',
+                      icon: CupertinoIcons.arrowshape_turn_up_right,
+                      value: 'forward',
+                    ),
+                    _OverlayActionItem(
+                      label: 'Kopyala',
+                      icon: CupertinoIcons.doc_on_doc,
+                      value: 'copy',
+                    ),
+                    if (message.sendStatus == ChatSendStatus.failed)
+                      _OverlayActionItem(
+                        label: 'Tekrar',
+                        icon: CupertinoIcons.refresh,
+                        value: 'retry',
+                      ),
+                    _OverlayActionItem(
+                      label: 'Sil',
+                      icon: CupertinoIcons.delete,
+                      value: 'delete',
+                      destructive: true,
+                    ),
+                  ],
+                  onSelected: (value) => Navigator.of(context).pop(value),
+                ),
+              ),
+            ],
+          ),
+        );
+      },
+    );
   }
 
   Future<void> _showDeleteMessageActions(ChatMessage message) async {
@@ -750,89 +1153,113 @@ class _ChatPageState extends State<ChatPage> {
   @override
   Widget build(BuildContext context) {
     final timeline = _timelineEntries();
+    final imageAttachments = _conversationImageAttachments();
     final readOnly = _isReadOnlyConversation;
     final canSend =
         !readOnly &&
         (messageController.text.trim().isNotEmpty || pendingAttachment != null);
+    final theme = Theme.of(context);
+    final isDark = theme.brightness == Brightness.dark;
+    final surface = isDark
+        ? theme.colorScheme.surfaceContainerHighest.withValues(alpha: 0.88)
+        : theme.colorScheme.surface.withValues(alpha: 0.74);
+    final borderColor = isDark
+        ? theme.colorScheme.outline.withValues(alpha: 0.7)
+        : Colors.white.withValues(alpha: 0.4);
+    final composerBorderColor = isDark
+        ? theme.colorScheme.outline.withValues(alpha: 0.62)
+        : Colors.white.withValues(alpha: 0.34);
+
     return CampusScaffold(
       body: Stack(
         children: [
           Column(
             children: [
-              const SizedBox(height: 28),
-              GlassCard(
-                child: Row(
-                  children: [
-                    Container(
-                      width: 48,
-                      height: 48,
-                      decoration: BoxDecoration(
-                        gradient: LinearGradient(
-                          colors: [widget.group.color, AppColors.ink],
+              SafeArea(
+                bottom: false,
+                child: Container(
+                  margin: const EdgeInsets.only(left: 34),
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 12,
+                    vertical: 10,
+                  ),
+                  decoration: BoxDecoration(
+                    color: surface,
+                    borderRadius: BorderRadius.circular(20),
+                    border: Border.all(color: borderColor),
+                  ),
+                  child: Row(
+                    children: [
+                      Container(
+                        width: 46,
+                        height: 46,
+                        decoration: BoxDecoration(
+                          gradient: LinearGradient(
+                            colors: [widget.group.color, AppColors.ink],
+                          ),
+                          shape: BoxShape.circle,
+                          image:
+                              (widget.group.avatarPath != null &&
+                                  widget.group.avatarPath!.isNotEmpty)
+                              ? DecorationImage(
+                                  image: NetworkImage(widget.group.avatarPath!),
+                                  fit: BoxFit.cover,
+                                )
+                              : null,
                         ),
-                        borderRadius: BorderRadius.circular(14),
-                        image:
-                            (widget.group.avatarPath != null &&
-                                widget.group.avatarPath!.isNotEmpty)
-                            ? DecorationImage(
-                                image: NetworkImage(widget.group.avatarPath!),
-                                fit: BoxFit.cover,
+                        child:
+                            (widget.group.avatarPath == null ||
+                                widget.group.avatarPath!.isEmpty)
+                            ? Icon(
+                                widget.group.isDirect
+                                    ? CupertinoIcons.person_fill
+                                    : CupertinoIcons.person_3_fill,
+                                color: Colors.white,
                               )
                             : null,
                       ),
-                      child:
-                          (widget.group.avatarPath == null ||
-                              widget.group.avatarPath!.isEmpty)
-                          ? Icon(
-                              widget.group.isDirect
-                                  ? CupertinoIcons.person_fill
-                                  : CupertinoIcons.person_3_fill,
-                              color: Colors.white,
-                            )
-                          : null,
-                    ),
-                    const SizedBox(width: 14),
-                    Expanded(
-                      child: GestureDetector(
-                        onTap: _openDetails,
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Text(
-                              _currentGroup.name,
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: Theme.of(context).textTheme.titleLarge
-                                  ?.copyWith(
-                                    fontSize: 18,
-                                    fontWeight: FontWeight.w600,
-                                    height: 1.15,
-                                  ),
-                            ),
-                            const SizedBox(height: 3),
-                            Text(
-                              _currentGroup.memberCount,
-                              style: Theme.of(
-                                context,
-                              ).textTheme.bodyMedium?.copyWith(fontSize: 13),
-                            ),
-                          ],
+                      const SizedBox(width: 12),
+                      Expanded(
+                        child: GestureDetector(
+                          onTap: _openDetails,
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                _currentGroup.name,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: theme.textTheme.titleLarge?.copyWith(
+                                  fontSize: 17,
+                                  fontWeight: FontWeight.w600,
+                                  height: 1.1,
+                                ),
+                              ),
+                              const SizedBox(height: 2),
+                              Text(
+                                _currentGroup.memberCount,
+                                style: theme.textTheme.bodyMedium?.copyWith(
+                                  fontSize: 12.5,
+                                ),
+                              ),
+                            ],
+                          ),
                         ),
                       ),
-                    ),
-                    FloatingIconButton(
-                      icon: CupertinoIcons.search,
-                      onTap: _searchMessages,
-                      size: 44,
-                    ),
-                  ],
+                      FloatingIconButton(
+                        icon: CupertinoIcons.search,
+                        onTap: _searchMessages,
+                        size: 42,
+                      ),
+                    ],
+                  ),
                 ),
               ),
-              const SizedBox(height: 16),
+              const SizedBox(height: 10),
               Expanded(
                 child: ListView.builder(
                   controller: scrollController,
-                  padding: const EdgeInsets.only(bottom: 12),
+                  padding: const EdgeInsets.fromLTRB(2, 0, 2, 8),
                   itemBuilder: (context, index) {
                     final entry = timeline[index];
                     if (entry.type == _ChatTimelineType.date) {
@@ -871,21 +1298,30 @@ class _ChatPageState extends State<ChatPage> {
 
                     if (message.isSystem) {
                       return Padding(
-                        padding: const EdgeInsets.only(bottom: 8),
+                        padding: const EdgeInsets.only(bottom: 6),
                         child: _MessageBubble(
                           message: message,
                           showSenderName: false,
                           showSenderAvatar: false,
                           reserveAvatarSpace: false,
                           isReadByPeer: false,
+                          reaction: _reactionFor(message),
+                          onImageTap: null,
+                          onAttachmentTap: null,
                         ),
                       );
                     }
+
+                    final imageAttachment = message.attachment;
+                    final canOpenImage =
+                        imageAttachment != null &&
+                        _isImageAttachment(imageAttachment) &&
+                        imageAttachments.contains(imageAttachment);
                     return GestureDetector(
                       onLongPressStart: (details) =>
-                          _showMessageActions(details, message),
+                          unawaited(_showMessageActions(message, details)),
                       child: Padding(
-                        padding: const EdgeInsets.only(bottom: 8),
+                        padding: const EdgeInsets.only(bottom: 6),
                         child: _MessageBubble(
                           message: message,
                           showSenderName: showSenderName,
@@ -893,6 +1329,21 @@ class _ChatPageState extends State<ChatPage> {
                           reserveAvatarSpace:
                               shouldGroupSenderMeta && !showSenderAvatar,
                           isReadByPeer: showReadByPeer,
+                          reaction: _reactionFor(message),
+                          onImageTap: canOpenImage
+                              ? () =>
+                                    unawaited(_openImageViewer(imageAttachment))
+                              : null,
+                          onAttachmentTap:
+                              imageAttachment != null && !canOpenImage
+                              ? () =>
+                                    unawaited(_openAttachment(imageAttachment))
+                              : null,
+                          onPollVote: message.messageType == 'poll'
+                              ? (optionId) => unawaited(_votePoll(message, optionId))
+                              : null,
+                          isPollVoting: message.id != null &&
+                              _pollVoteInFlight.contains(message.id!),
                           onSenderTap: () =>
                               unawaited(_openSenderProfile(message)),
                         ),
@@ -904,8 +1355,16 @@ class _ChatPageState extends State<ChatPage> {
               ),
               if (readOnly)
                 Padding(
-                  padding: const EdgeInsets.only(bottom: 8),
-                  child: GlassCard(
+                  padding: const EdgeInsets.only(bottom: 6),
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 12,
+                      vertical: 10,
+                    ),
+                    decoration: BoxDecoration(
+                      color: surface,
+                      borderRadius: BorderRadius.circular(16),
+                    ),
                     child: Row(
                       children: [
                         const Icon(CupertinoIcons.lock_fill, size: 16),
@@ -921,10 +1380,12 @@ class _ChatPageState extends State<ChatPage> {
                     ),
                   ),
                 ),
-              GlassCard(
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 12,
-                  vertical: 10,
+              Container(
+                padding: const EdgeInsets.fromLTRB(10, 9, 10, 8),
+                decoration: BoxDecoration(
+                  color: surface,
+                  borderRadius: BorderRadius.circular(18),
+                  border: Border.all(color: composerBorderColor),
                 ),
                 child: Column(
                   children: [
@@ -936,7 +1397,9 @@ class _ChatPageState extends State<ChatPage> {
                           vertical: 10,
                         ),
                         decoration: BoxDecoration(
-                          color: AppColors.sunrise.withValues(alpha: 0.14),
+                          color: isDark
+                              ? const Color(0x66313E52)
+                              : AppColors.sunrise.withValues(alpha: 0.14),
                           borderRadius: BorderRadius.circular(16),
                         ),
                         child: Row(
@@ -1015,10 +1478,10 @@ class _ChatPageState extends State<ChatPage> {
                           icon: CupertinoIcons.plus,
                           onTap: () {
                             if (readOnly) return;
-                            unawaited(_pickDocumentAttachment());
+                            unawaited(_onPlusTapped());
                           },
                           size: 42,
-                          opacity: 0.58,
+                          opacity: _showAttachmentTray ? 0.9 : 0.5,
                         ),
                         const SizedBox(width: 8),
                         Expanded(
@@ -1028,7 +1491,11 @@ class _ChatPageState extends State<ChatPage> {
                               vertical: 2,
                             ),
                             decoration: BoxDecoration(
-                              color: Colors.white.withValues(alpha: 0.52),
+                              color: isDark
+                                  ? theme.colorScheme.surface.withValues(
+                                      alpha: 0.95,
+                                    )
+                                  : Colors.white.withValues(alpha: 0.52),
                               borderRadius: BorderRadius.circular(24),
                             ),
                             child: Row(
@@ -1036,7 +1503,7 @@ class _ChatPageState extends State<ChatPage> {
                                 IconButton(
                                   onPressed: readOnly
                                       ? null
-                                      : () => unawaited(_pickImageAttachment()),
+                                      : () => unawaited(_openCustomCamera()),
                                   icon: const Icon(
                                     CupertinoIcons.camera_fill,
                                     size: 18,
@@ -1045,7 +1512,13 @@ class _ChatPageState extends State<ChatPage> {
                                 Expanded(
                                   child: TextField(
                                     controller: messageController,
+                                    focusNode: _composerFocusNode,
                                     enabled: !readOnly,
+                                    onTap: () {
+                                      if (_showAttachmentTray) {
+                                        setState(() => _showAttachmentTray = false);
+                                      }
+                                    },
                                     onChanged: (_) => setState(() {}),
                                     minLines: 1,
                                     maxLines: 4,
@@ -1079,26 +1552,40 @@ class _ChatPageState extends State<ChatPage> {
                             onPressed: canSend
                                 ? () => unawaited(_sendMessage())
                                 : null,
-                            child: Icon(
-                              canSend
-                                  ? CupertinoIcons.arrow_up
-                                  : CupertinoIcons.mic_fill,
+                            child: const Icon(
+                              CupertinoIcons.arrow_up,
                               size: 18,
                             ),
                           ),
                         ),
                       ],
                     ),
+                    AnimatedSize(
+                      duration: const Duration(milliseconds: 200),
+                      curve: Curves.easeOut,
+                      child: _showAttachmentTray && !readOnly
+                          ? Padding(
+                              padding: const EdgeInsets.only(top: 10),
+                              child: _AttachmentTray(
+                                onPhotosTap: () => unawaited(_pickMediaAttachment()),
+                                onCameraTap: () => unawaited(_openCustomCamera()),
+                                onDocumentTap: () =>
+                                    unawaited(_pickDocumentAttachment()),
+                                onPollTap: () => unawaited(_openPollComposer()),
+                              ),
+                            )
+                          : const SizedBox.shrink(),
+                    ),
                   ],
                 ),
               ),
-              const SizedBox(height: 14),
+              const SizedBox(height: 10),
             ],
           ),
           if (_showJumpToBottom)
             Positioned(
               right: 10,
-              bottom: 100,
+              bottom: 92,
               child: FloatingActionButton.small(
                 heroTag: null,
                 onPressed: _scrollToBottom,
@@ -1135,13 +1622,17 @@ class _TimelineChip extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+
     return Padding(
       padding: const EdgeInsets.only(bottom: 8),
       child: Center(
         child: Container(
           padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
           decoration: BoxDecoration(
-            color: Colors.white.withValues(alpha: 0.52),
+            color: isDark
+                ? const Color(0x70303F56)
+                : Colors.white.withValues(alpha: 0.52),
             borderRadius: BorderRadius.circular(999),
           ),
           child: Text(
@@ -1183,6 +1674,277 @@ class _UnreadDivider extends StatelessWidget {
   }
 }
 
+class _OverlayReactionBar extends StatelessWidget {
+  const _OverlayReactionBar({
+    required this.reactions,
+    required this.currentReaction,
+    required this.onSelected,
+    this.onRemove,
+  });
+
+  final List<String> reactions;
+  final String? currentReaction;
+  final ValueChanged<String> onSelected;
+  final VoidCallback? onRemove;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final isDark = theme.brightness == Brightness.dark;
+    return Container(
+      height: 52,
+      padding: const EdgeInsets.symmetric(horizontal: 8),
+      decoration: BoxDecoration(
+        color: isDark ? const Color(0xE6222A35) : const Color(0xF3FFFFFF),
+        borderRadius: BorderRadius.circular(999),
+        border: Border.all(
+          color: theme.colorScheme.outline.withValues(alpha: 0.45),
+        ),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          for (final emoji in reactions)
+            _ReactionIconButton(
+              emoji: emoji,
+              selected: currentReaction == emoji,
+              onTap: () => onSelected(emoji),
+            ),
+          if (onRemove != null)
+            Padding(
+              padding: const EdgeInsets.only(left: 6),
+              child: _SmallRoundIconButton(
+                icon: CupertinoIcons.xmark,
+                onTap: onRemove!,
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+}
+
+class _ReactionIconButton extends StatefulWidget {
+  const _ReactionIconButton({
+    required this.emoji,
+    required this.selected,
+    required this.onTap,
+  });
+
+  final String emoji;
+  final bool selected;
+  final VoidCallback onTap;
+
+  @override
+  State<_ReactionIconButton> createState() => _ReactionIconButtonState();
+}
+
+class _ReactionIconButtonState extends State<_ReactionIconButton> {
+  bool _pressed = false;
+
+  @override
+  Widget build(BuildContext context) {
+    return AnimatedScale(
+      duration: const Duration(milliseconds: 110),
+      scale: _pressed ? 0.9 : 1,
+      child: Material(
+        color: Colors.transparent,
+        child: InkWell(
+          borderRadius: BorderRadius.circular(999),
+          onTap: () async {
+            await HapticFeedback.selectionClick();
+            widget.onTap();
+          },
+          onTapDown: (_) => setState(() => _pressed = true),
+          onTapCancel: () => setState(() => _pressed = false),
+          onTapUp: (_) => setState(() => _pressed = false),
+          child: Container(
+            width: 40,
+            height: 40,
+            alignment: Alignment.center,
+            decoration: BoxDecoration(
+              color: widget.selected
+                  ? Colors.white.withValues(alpha: 0.16)
+                  : null,
+              borderRadius: BorderRadius.circular(999),
+            ),
+            child: Text(widget.emoji, style: const TextStyle(fontSize: 26)),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _SmallRoundIconButton extends StatefulWidget {
+  const _SmallRoundIconButton({required this.icon, required this.onTap});
+
+  final IconData icon;
+  final VoidCallback onTap;
+
+  @override
+  State<_SmallRoundIconButton> createState() => _SmallRoundIconButtonState();
+}
+
+class _SmallRoundIconButtonState extends State<_SmallRoundIconButton> {
+  bool _pressed = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    return AnimatedScale(
+      duration: const Duration(milliseconds: 110),
+      scale: _pressed ? 0.9 : 1,
+      child: Material(
+        color: Colors.transparent,
+        child: InkWell(
+          borderRadius: BorderRadius.circular(999),
+          onTap: () async {
+            await HapticFeedback.selectionClick();
+            widget.onTap();
+          },
+          onTapDown: (_) => setState(() => _pressed = true),
+          onTapCancel: () => setState(() => _pressed = false),
+          onTapUp: (_) => setState(() => _pressed = false),
+          child: Container(
+            width: 34,
+            height: 34,
+            alignment: Alignment.center,
+            decoration: BoxDecoration(
+              color: isDark
+                  ? Colors.white.withValues(alpha: 0.14)
+                  : Colors.black.withValues(alpha: 0.08),
+              borderRadius: BorderRadius.circular(999),
+            ),
+            child: Icon(widget.icon, size: 16),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _OverlayActionItem {
+  const _OverlayActionItem({
+    required this.label,
+    required this.icon,
+    required this.value,
+    this.destructive = false,
+  });
+
+  final String label;
+  final IconData icon;
+  final String value;
+  final bool destructive;
+}
+
+class _OverlayActionSheet extends StatelessWidget {
+  const _OverlayActionSheet({
+    required this.width,
+    required this.items,
+    required this.onSelected,
+  });
+
+  final double width;
+  final List<_OverlayActionItem> items;
+  final ValueChanged<String> onSelected;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final isDark = theme.brightness == Brightness.dark;
+    return Container(
+      width: width,
+      decoration: BoxDecoration(
+        color: isDark ? const Color(0xE6222A35) : const Color(0xF3FFFFFF),
+        borderRadius: BorderRadius.circular(18),
+        border: Border.all(
+          color: theme.colorScheme.outline.withValues(alpha: 0.4),
+        ),
+      ),
+      child: Column(
+        children: [
+          for (var i = 0; i < items.length; i++)
+            _OverlayActionRow(
+              item: items[i],
+              showDivider: i != items.length - 1,
+              onTap: () => onSelected(items[i].value),
+            ),
+        ],
+      ),
+    );
+  }
+}
+
+class _OverlayActionRow extends StatefulWidget {
+  const _OverlayActionRow({
+    required this.item,
+    required this.showDivider,
+    required this.onTap,
+  });
+
+  final _OverlayActionItem item;
+  final bool showDivider;
+  final VoidCallback onTap;
+
+  @override
+  State<_OverlayActionRow> createState() => _OverlayActionRowState();
+}
+
+class _OverlayActionRowState extends State<_OverlayActionRow> {
+  bool _pressed = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final color = widget.item.destructive
+        ? AppColors.coral
+        : theme.colorScheme.onSurface;
+    return AnimatedScale(
+      duration: const Duration(milliseconds: 110),
+      scale: _pressed ? 0.985 : 1,
+      child: Material(
+        color: Colors.transparent,
+        child: InkWell(
+          onTap: () async {
+            await HapticFeedback.selectionClick();
+            widget.onTap();
+          },
+          onTapDown: (_) => setState(() => _pressed = true),
+          onTapCancel: () => setState(() => _pressed = false),
+          onTapUp: (_) => setState(() => _pressed = false),
+          child: Container(
+            height: 54,
+            padding: const EdgeInsets.symmetric(horizontal: 14),
+            decoration: BoxDecoration(
+              border: widget.showDivider
+                  ? Border(
+                      bottom: BorderSide(
+                        color: theme.colorScheme.outline.withValues(
+                          alpha: 0.32,
+                        ),
+                      ),
+                    )
+                  : null,
+            ),
+            child: Row(
+              children: [
+                Expanded(
+                  child: Text(
+                    widget.item.label,
+                    style: theme.textTheme.titleMedium?.copyWith(color: color),
+                  ),
+                ),
+                Icon(widget.item.icon, size: 20, color: color),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
 class _MessageBubble extends StatelessWidget {
   const _MessageBubble({
     required this.message,
@@ -1190,6 +1952,11 @@ class _MessageBubble extends StatelessWidget {
     required this.showSenderAvatar,
     required this.reserveAvatarSpace,
     required this.isReadByPeer,
+    this.reaction,
+    this.onImageTap,
+    this.onAttachmentTap,
+    this.onPollVote,
+    this.isPollVoting = false,
     this.onSenderTap,
   });
 
@@ -1198,16 +1965,25 @@ class _MessageBubble extends StatelessWidget {
   final bool showSenderAvatar;
   final bool reserveAvatarSpace;
   final bool isReadByPeer;
+  final String? reaction;
+  final VoidCallback? onImageTap;
+  final VoidCallback? onAttachmentTap;
+  final ValueChanged<String>? onPollVote;
+  final bool isPollVoting;
   final VoidCallback? onSenderTap;
 
   @override
   Widget build(BuildContext context) {
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+
     if (message.isSystem) {
       return Center(
         child: Container(
           padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
           decoration: BoxDecoration(
-            color: Colors.white.withValues(alpha: 0.58),
+            color: isDark
+                ? const Color(0x7A32435B)
+                : Colors.white.withValues(alpha: 0.58),
             borderRadius: BorderRadius.circular(999),
           ),
           child: Text(
@@ -1223,7 +1999,9 @@ class _MessageBubble extends StatelessWidget {
         : CrossAxisAlignment.start;
     final bubbleColor = message.isMe
         ? AppColors.teal
-        : Colors.white.withValues(alpha: 0.65);
+        : (isDark
+              ? const Color(0xCC2A394F)
+              : Colors.white.withValues(alpha: 0.65));
 
     return Column(
       crossAxisAlignment: alignment,
@@ -1308,7 +2086,9 @@ class _MessageBubble extends StatelessWidget {
                         Container(
                           padding: const EdgeInsets.all(8),
                           decoration: BoxDecoration(
-                            color: Colors.black.withValues(alpha: 0.08),
+                            color: isDark
+                                ? Colors.white.withValues(alpha: 0.08)
+                                : Colors.black.withValues(alpha: 0.08),
                             borderRadius: BorderRadius.circular(10),
                           ),
                           child: Text(
@@ -1318,35 +2098,61 @@ class _MessageBubble extends StatelessWidget {
                         ),
                         const SizedBox(height: 8),
                       ],
+                      if (message.messageType == 'poll' &&
+                          message.payload != null) ...[
+                        _PollMessageCard(
+                          payload: message.payload!,
+                          currentUserId: SupabaseService.currentUserId,
+                          isMe: message.isMe,
+                          isVoting: isPollVoting,
+                          onVote: onPollVote,
+                        ),
+                        const SizedBox(height: 8),
+                      ],
                       if (message.attachment != null) ...[
                         if (_isImageAttachment(message.attachment!)) ...[
-                          ClipRRect(
-                            borderRadius: BorderRadius.circular(12),
-                            child: Image.network(
-                              _attachmentUrl(message.attachment!),
-                              height: 170,
-                              width: 170,
-                              fit: BoxFit.cover,
-                              errorBuilder: (context, error, stackTrace) =>
-                                  Container(
-                                    height: 90,
-                                    width: 170,
-                                    alignment: Alignment.center,
-                                    color: Colors.black.withValues(alpha: 0.08),
-                                    child: const Text('Görsel yüklenemedi'),
-                                  ),
+                          GestureDetector(
+                            onTap: onImageTap,
+                            child: ClipRRect(
+                              borderRadius: BorderRadius.circular(12),
+                              child: _CachedAttachmentImage(
+                                attachmentRef: message.attachment!,
+                                height: 220,
+                                width: 220,
+                                fit: BoxFit.cover,
+                                errorBuilder: (context, error, stackTrace) =>
+                                    Container(
+                                      height: 120,
+                                      width: 220,
+                                      alignment: Alignment.center,
+                                      color: isDark
+                                          ? Colors.white.withValues(alpha: 0.08)
+                                          : Colors.black.withValues(
+                                              alpha: 0.08,
+                                            ),
+                                      child: const Text('Görsel yüklenemedi'),
+                                    ),
+                              ),
                             ),
                           ),
                           const SizedBox(height: 8),
                         ] else ...[
-                          const TagBadge(
-                            label: 'Ek dosya',
-                            variant: TagBadgeVariant.unread,
-                          ),
-                          const SizedBox(height: 8),
-                          Text(
-                            _attachmentLabel(message.attachment!),
-                            style: Theme.of(context).textTheme.bodySmall,
+                          GestureDetector(
+                            onTap: onAttachmentTap,
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                const TagBadge(
+                                  label: 'Ek dosya',
+                                  variant: TagBadgeVariant.unread,
+                                ),
+                                const SizedBox(height: 8),
+                                Text(
+                                  _attachmentLabel(message.attachment!),
+                                  style: Theme.of(context).textTheme.bodySmall,
+                                ),
+                              ],
+                            ),
                           ),
                           const SizedBox(height: 8),
                         ],
@@ -1360,7 +2166,9 @@ class _MessageBubble extends StatelessWidget {
                                 height: 1.2,
                                 color: message.isMe
                                     ? Colors.white
-                                    : AppColors.ink,
+                                    : (isDark
+                                          ? AppColors.textPrimary(true)
+                                          : AppColors.ink),
                                 fontStyle:
                                     message.message.trim() == 'Bu mesaj silindi'
                                     ? FontStyle.italic
@@ -1379,7 +2187,9 @@ class _MessageBubble extends StatelessWidget {
                                   fontSize: 10.5,
                                   color: message.isMe
                                       ? Colors.white70
-                                      : AppColors.slate,
+                                      : (isDark
+                                            ? AppColors.textSecondary(true)
+                                            : AppColors.slate),
                                 ),
                           ),
                           if (message.isMe) ...[
@@ -1417,7 +2227,1403 @@ class _MessageBubble extends StatelessWidget {
             ),
           ],
         ),
+        if (reaction != null)
+          Padding(
+            padding: EdgeInsets.only(
+              top: 3,
+              right: message.isMe ? 0 : 44,
+              left: message.isMe ? 44 : 0,
+            ),
+            child: Container(
+              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+              decoration: BoxDecoration(
+                color: isDark
+                    ? Colors.white.withValues(alpha: 0.14)
+                    : Colors.black.withValues(alpha: 0.06),
+                borderRadius: BorderRadius.circular(999),
+              ),
+              child: Text(reaction!, style: const TextStyle(fontSize: 14)),
+            ),
+          ),
       ],
+    );
+  }
+}
+
+class _CachedAttachmentImage extends StatefulWidget {
+  const _CachedAttachmentImage({
+    required this.attachmentRef,
+    required this.width,
+    required this.height,
+    required this.fit,
+    required this.errorBuilder,
+  });
+
+  final String attachmentRef;
+  final double width;
+  final double height;
+  final BoxFit fit;
+  final Widget Function(BuildContext, Object, StackTrace?) errorBuilder;
+
+  @override
+  State<_CachedAttachmentImage> createState() => _CachedAttachmentImageState();
+}
+
+class _CachedAttachmentImageState extends State<_CachedAttachmentImage> {
+  late Future<File> _localFuture;
+
+  @override
+  void initState() {
+    super.initState();
+    _localFuture = MediaCacheService.ensureLocal(widget.attachmentRef);
+  }
+
+  @override
+  void didUpdateWidget(covariant _CachedAttachmentImage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.attachmentRef != widget.attachmentRef) {
+      _localFuture = MediaCacheService.ensureLocal(widget.attachmentRef);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return FutureBuilder<File>(
+      future: _localFuture,
+      builder: (context, snapshot) {
+        if (snapshot.connectionState != ConnectionState.done) {
+          return Container(
+            width: widget.width,
+            height: widget.height,
+            color: Theme.of(context).colorScheme.surfaceContainerHighest,
+          );
+        }
+        if (snapshot.hasError || !snapshot.hasData) {
+          return widget.errorBuilder(
+            context,
+            snapshot.error ?? 'download_failed',
+            null,
+          );
+        }
+        return Image.file(
+          snapshot.data!,
+          width: widget.width,
+          height: widget.height,
+          fit: widget.fit,
+          gaplessPlayback: true,
+        );
+      },
+    );
+  }
+}
+
+class _ChatImageViewerPage extends StatefulWidget {
+  const _ChatImageViewerPage({
+    required this.imageAttachments,
+    required this.initialIndex,
+  });
+
+  final List<String> imageAttachments;
+  final int initialIndex;
+
+  @override
+  State<_ChatImageViewerPage> createState() => _ChatImageViewerPageState();
+}
+
+class _ChatImageViewerPageState extends State<_ChatImageViewerPage> {
+  late final PageController _pageController;
+  late int _index;
+  double _verticalDragOffset = 0;
+  double _currentScale = 1;
+  bool _savingToGallery = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _index = widget.initialIndex;
+    _pageController = PageController(initialPage: widget.initialIndex);
+  }
+
+  @override
+  void dispose() {
+    _pageController.dispose();
+    super.dispose();
+  }
+
+  Future<void> _saveCurrentToGallery() async {
+    if (_savingToGallery) return;
+    setState(() => _savingToGallery = true);
+    final attachmentRef = widget.imageAttachments[_index];
+    try {
+      final result = await MediaCacheService.exportToGallery(
+        attachmentRef,
+        preferredType: MediaAttachmentType.image,
+      );
+      if (!mounted) return;
+      final message = switch (result) {
+        GalleryExportResult.saved => 'Galeriye kaydedildi.',
+        GalleryExportResult.alreadySaved =>
+          'Bu fotoğraf daha önce galeriye kaydedildi.',
+        GalleryExportResult.permissionDenied =>
+          'Galeri izni kapalı. Ayarlardan izin vermen gerekiyor.',
+        GalleryExportResult.unsupported =>
+          'Bu dosya türü galeriye kaydedilemiyor.',
+        GalleryExportResult.failed =>
+          'Galeriye kaydetme başarısız oldu.',
+      };
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(message)));
+      if (result == GalleryExportResult.permissionDenied) {
+        await _showGalleryPermissionSheet();
+      }
+    } catch (error) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(SnackBar(content: Text('Galeriye kaydetme hatası: $error')));
+    } finally {
+      if (mounted) {
+        setState(() => _savingToGallery = false);
+      }
+    }
+  }
+
+  Future<void> _showGalleryPermissionSheet() async {
+    await showModalBottomSheet<void>(
+      context: context,
+      backgroundColor: const Color(0xFF131313),
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(18)),
+      ),
+      builder: (sheetContext) {
+        return SafeArea(
+          top: false,
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(18, 14, 18, 20),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Text(
+                  'Galeri izni kapalı',
+                  style: TextStyle(
+                    color: Colors.white,
+                    fontWeight: FontWeight.w700,
+                    fontSize: 16,
+                  ),
+                ),
+                const SizedBox(height: 8),
+                Text(
+                  'Fotoğrafı kaydetmek için uygulama izinlerinde Fotoğraflar erişimini aç.',
+                  style: TextStyle(
+                    color: Colors.white.withValues(alpha: 0.82),
+                    height: 1.3,
+                  ),
+                ),
+                const SizedBox(height: 16),
+                Row(
+                  children: [
+                    Expanded(
+                      child: OutlinedButton(
+                        onPressed: () => Navigator.of(sheetContext).pop(),
+                        style: OutlinedButton.styleFrom(
+                          foregroundColor: Colors.white,
+                          side: BorderSide(
+                            color: Colors.white.withValues(alpha: 0.28),
+                          ),
+                        ),
+                        child: const Text('Kapat'),
+                      ),
+                    ),
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: FilledButton(
+                        onPressed: () {
+                          Navigator.of(sheetContext).pop();
+                          AppSettings.openAppSettings();
+                        },
+                        child: const Text('Ayarları aç'),
+                      ),
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          ),
+        );
+      },
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final dragRatio = (_verticalDragOffset.abs() / 320).clamp(0.0, 1.0);
+    final backgroundOpacity = 1 - (dragRatio * 0.55);
+    final dragScale = 1 - (dragRatio * 0.14);
+    final topInset = MediaQuery.of(context).padding.top;
+
+    return Scaffold(
+      backgroundColor: Colors.black.withValues(alpha: backgroundOpacity),
+      body: Stack(
+        children: [
+          GestureDetector(
+            behavior: HitTestBehavior.translucent,
+            onVerticalDragUpdate: (details) {
+              if (_currentScale > 1.01) return;
+              setState(() {
+                _verticalDragOffset += details.delta.dy;
+              });
+            },
+            onVerticalDragEnd: (details) {
+              if (_currentScale > 1.01) return;
+              final shouldClose =
+                  _verticalDragOffset.abs() > 140 ||
+                  details.primaryVelocity != null &&
+                      details.primaryVelocity!.abs() > 950;
+              if (shouldClose) {
+                Navigator.of(context).pop();
+                return;
+              }
+              setState(() {
+                _verticalDragOffset = 0;
+              });
+            },
+            child: Transform.translate(
+              offset: Offset(0, _verticalDragOffset),
+              child: Transform.scale(
+                scale: dragScale,
+                child: PageView.builder(
+                  controller: _pageController,
+                  physics: _currentScale > 1.01
+                      ? const NeverScrollableScrollPhysics()
+                      : const BouncingScrollPhysics(),
+                  itemCount: widget.imageAttachments.length,
+                  onPageChanged: (value) => setState(() {
+                    _index = value;
+                    _currentScale = 1;
+                    _verticalDragOffset = 0;
+                  }),
+                  itemBuilder: (context, index) {
+                    final raw = widget.imageAttachments[index];
+                    return Center(
+                      child: _ZoomableChatImage(
+                        attachmentRef: raw,
+                        onScaleChanged: (scale) {
+                          if (_index != index) return;
+                          if (_currentScale == scale) return;
+                          setState(() {
+                            _currentScale = scale;
+                            if (scale > 1.01 && _verticalDragOffset != 0) {
+                              _verticalDragOffset = 0;
+                            }
+                          });
+                        },
+                        errorBuilder: (context, error, stackTrace) =>
+                            const Padding(
+                              padding: EdgeInsets.all(20),
+                              child: Text(
+                                'Görsel yüklenemedi',
+                                style: TextStyle(color: Colors.white),
+                              ),
+                            ),
+                      ),
+                    );
+                  },
+                ),
+              ),
+            ),
+          ),
+          Positioned(
+            top: topInset + 8,
+            left: 8,
+            right: 8,
+            child: Row(
+              children: [
+                IconButton(
+                  onPressed: () => Navigator.of(context).pop(),
+                  icon: const Icon(CupertinoIcons.back, color: Colors.white),
+                ),
+                const Spacer(),
+                IconButton(
+                  onPressed: () => unawaited(_saveCurrentToGallery()),
+                  icon: _savingToGallery
+                      ? const SizedBox(
+                          width: 18,
+                          height: 18,
+                          child: CupertinoActivityIndicator(
+                            color: Colors.white,
+                          ),
+                        )
+                      : const Icon(
+                          CupertinoIcons.arrow_down_to_line,
+                          color: Colors.white,
+                        ),
+                ),
+                Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 12,
+                    vertical: 6,
+                  ),
+                  decoration: BoxDecoration(
+                    color: Colors.black.withValues(alpha: 0.45),
+                    borderRadius: BorderRadius.circular(999),
+                  ),
+                  child: Text(
+                    '${_index + 1}/${widget.imageAttachments.length}',
+                    style: const TextStyle(color: Colors.white),
+                  ),
+                ),
+              ],
+            ),
+          ),
+          Positioned(
+            left: 0,
+            right: 0,
+            bottom: 0,
+            child: SafeArea(
+              top: false,
+              child: SizedBox(
+                height: 96,
+                child: Column(
+                  children: [
+                    Container(
+                      height: 24,
+                      decoration: BoxDecoration(
+                        gradient: LinearGradient(
+                          begin: Alignment.topCenter,
+                          end: Alignment.bottomCenter,
+                          colors: [
+                            Colors.transparent,
+                            Colors.black.withValues(alpha: 0.45),
+                          ],
+                        ),
+                      ),
+                    ),
+                    Expanded(
+                      child: Container(
+                        color: Colors.black.withValues(alpha: 0.55),
+                        padding: const EdgeInsets.fromLTRB(10, 8, 10, 10),
+                        child: ListView.separated(
+                          scrollDirection: Axis.horizontal,
+                          itemCount: widget.imageAttachments.length,
+                          separatorBuilder: (_, __) => const SizedBox(width: 8),
+                          itemBuilder: (context, index) {
+                            final selected = index == _index;
+                            final ref = widget.imageAttachments[index];
+                            return GestureDetector(
+                              onTap: () {
+                                _pageController.animateToPage(
+                                  index,
+                                  duration: const Duration(milliseconds: 180),
+                                  curve: Curves.easeOut,
+                                );
+                              },
+                              child: AnimatedContainer(
+                                duration: const Duration(milliseconds: 140),
+                                width: 58,
+                                height: 58,
+                                padding: const EdgeInsets.all(2),
+                                decoration: BoxDecoration(
+                                  borderRadius: BorderRadius.circular(8),
+                                  border: Border.all(
+                                    color: selected
+                                        ? const Color(0xFF25D366)
+                                        : Colors.white.withValues(alpha: 0.2),
+                                    width: selected ? 2 : 1,
+                                  ),
+                                ),
+                                child: ClipRRect(
+                                  borderRadius: BorderRadius.circular(6),
+                                  child: _CachedAttachmentImage(
+                                    attachmentRef: ref,
+                                    width: 54,
+                                    height: 54,
+                                    fit: BoxFit.cover,
+                                    errorBuilder: (_, __, ___) => Container(
+                                      color: Colors.black.withValues(alpha: 0.25),
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            );
+                          },
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _ZoomableChatImage extends StatefulWidget {
+  const _ZoomableChatImage({
+    required this.attachmentRef,
+    required this.onScaleChanged,
+    required this.errorBuilder,
+  });
+
+  final String attachmentRef;
+  final ValueChanged<double> onScaleChanged;
+  final Widget Function(BuildContext, Object, StackTrace?) errorBuilder;
+
+  @override
+  State<_ZoomableChatImage> createState() => _ZoomableChatImageState();
+}
+
+class _ZoomableChatImageState extends State<_ZoomableChatImage>
+    with SingleTickerProviderStateMixin {
+  final TransformationController _transformationController =
+      TransformationController();
+  TapDownDetails? _doubleTapDetails;
+  late Future<File> _localFuture;
+  late final AnimationController _zoomAnimationController;
+  Animation<Matrix4>? _zoomAnimation;
+
+  @override
+  void initState() {
+    super.initState();
+    _localFuture = MediaCacheService.ensureLocal(widget.attachmentRef);
+    _zoomAnimationController =
+        AnimationController(
+          vsync: this,
+          duration: const Duration(milliseconds: 220),
+        )..addListener(() {
+          final value = _zoomAnimation?.value;
+          if (value == null) return;
+          _transformationController.value = value;
+          _notifyScale();
+        });
+  }
+
+  @override
+  void didUpdateWidget(covariant _ZoomableChatImage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.attachmentRef != widget.attachmentRef) {
+      _localFuture = MediaCacheService.ensureLocal(widget.attachmentRef);
+      _transformationController.value = Matrix4.identity();
+      _notifyScale();
+    }
+  }
+
+  @override
+  void dispose() {
+    _zoomAnimationController.dispose();
+    _transformationController.dispose();
+    super.dispose();
+  }
+
+  void _animateToMatrix(Matrix4 target) {
+    _zoomAnimation =
+        Matrix4Tween(
+          begin: _transformationController.value,
+          end: target,
+        ).animate(
+          CurvedAnimation(
+            parent: _zoomAnimationController,
+            curve: Curves.easeOut,
+          ),
+        );
+    _zoomAnimationController
+      ..stop()
+      ..forward(from: 0);
+  }
+
+  void _notifyScale() {
+    widget.onScaleChanged(
+      _transformationController.value.getMaxScaleOnAxis().clamp(1.0, 4.0),
+    );
+  }
+
+  void _handleDoubleTap() {
+    final details = _doubleTapDetails;
+    if (details == null) return;
+
+    final current = _transformationController.value.getMaxScaleOnAxis();
+    if (current > 1.2) {
+      _animateToMatrix(Matrix4.identity());
+      return;
+    }
+
+    const targetScale = 2.6;
+    final position = details.localPosition;
+    final shiftX = (1 - targetScale) * position.dx;
+    final shiftY = (1 - targetScale) * position.dy;
+
+    final zoomed = Matrix4.identity();
+    zoomed.setEntry(0, 0, targetScale);
+    zoomed.setEntry(1, 1, targetScale);
+    zoomed.setEntry(0, 3, shiftX);
+    zoomed.setEntry(1, 3, shiftY);
+    _animateToMatrix(zoomed);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return FutureBuilder<File>(
+      future: _localFuture,
+      builder: (context, snapshot) {
+        if (snapshot.connectionState != ConnectionState.done) {
+          return Container(
+            width: double.infinity,
+            height: double.infinity,
+            color: Colors.black.withValues(alpha: 0.2),
+          );
+        }
+        if (snapshot.hasError || !snapshot.hasData) {
+          return widget.errorBuilder(
+            context,
+            snapshot.error ?? 'download_failed',
+            null,
+          );
+        }
+        return GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          onDoubleTapDown: (details) => _doubleTapDetails = details,
+          onDoubleTap: _handleDoubleTap,
+          child: InteractiveViewer(
+            transformationController: _transformationController,
+            minScale: 1,
+            maxScale: 4,
+            onInteractionUpdate: (_) => _notifyScale(),
+            onInteractionEnd: (_) => _notifyScale(),
+            child: Image.file(
+              snapshot.data!,
+              fit: BoxFit.contain,
+              gaplessPlayback: true,
+            ),
+          ),
+        );
+      },
+    );
+  }
+}
+
+class _AttachmentTray extends StatelessWidget {
+  const _AttachmentTray({
+    required this.onPhotosTap,
+    required this.onCameraTap,
+    required this.onDocumentTap,
+    required this.onPollTap,
+  });
+
+  final VoidCallback onPhotosTap;
+  final VoidCallback onCameraTap;
+  final VoidCallback onDocumentTap;
+  final VoidCallback onPollTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    return Container(
+      padding: const EdgeInsets.fromLTRB(8, 8, 8, 10),
+      decoration: BoxDecoration(
+        color: isDark ? const Color(0xFF152132) : Colors.white.withValues(alpha: 0.78),
+        borderRadius: BorderRadius.circular(16),
+        border: Border.all(
+          color: Theme.of(context).colorScheme.outline.withValues(alpha: 0.35),
+        ),
+      ),
+      child: Row(
+        children: [
+          Expanded(
+            child: _AttachmentTrayItem(
+              icon: CupertinoIcons.photo,
+              label: 'Fotoğraflar',
+              color: const Color(0xFF3E7BFA),
+              onTap: onPhotosTap,
+            ),
+          ),
+          Expanded(
+            child: _AttachmentTrayItem(
+              icon: CupertinoIcons.camera_fill,
+              label: 'Kamera',
+              color: const Color(0xFF31A8AD),
+              onTap: onCameraTap,
+            ),
+          ),
+          Expanded(
+            child: _AttachmentTrayItem(
+              icon: CupertinoIcons.doc,
+              label: 'Belge',
+              color: const Color(0xFF7965F1),
+              onTap: onDocumentTap,
+            ),
+          ),
+          Expanded(
+            child: _AttachmentTrayItem(
+              icon: CupertinoIcons.chart_bar_alt_fill,
+              label: 'Anket',
+              color: const Color(0xFFEF8C37),
+              onTap: onPollTap,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _AttachmentTrayItem extends StatelessWidget {
+  const _AttachmentTrayItem({
+    required this.icon,
+    required this.label,
+    required this.color,
+    required this.onTap,
+  });
+
+  final IconData icon;
+  final String label;
+  final Color color;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    return InkWell(
+      onTap: onTap,
+      borderRadius: BorderRadius.circular(12),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 6),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Container(
+              width: 44,
+              height: 44,
+              decoration: BoxDecoration(
+                color: color,
+                borderRadius: BorderRadius.circular(14),
+              ),
+              child: Icon(icon, color: Colors.white, size: 22),
+            ),
+            const SizedBox(height: 6),
+            Text(
+              label,
+              style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                    fontSize: 11,
+                    fontWeight: FontWeight.w600,
+                  ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _PollDraft {
+  const _PollDraft({required this.question, required this.options});
+
+  final String question;
+  final List<String> options;
+
+  Map<String, dynamic> toPayload() {
+    final idSeed = DateTime.now().millisecondsSinceEpoch;
+    return {
+      'question': question,
+      'options': [
+        for (var i = 0; i < options.length; i++)
+          {'id': 'opt_${idSeed}_$i', 'text': options[i], 'voters': <String>[]},
+      ],
+    };
+  }
+}
+
+class _PollComposerSheet extends StatefulWidget {
+  const _PollComposerSheet();
+
+  @override
+  State<_PollComposerSheet> createState() => _PollComposerSheetState();
+}
+
+class _PollComposerSheetState extends State<_PollComposerSheet> {
+  final TextEditingController _questionController = TextEditingController();
+  final List<TextEditingController> _optionControllers = [
+    TextEditingController(),
+    TextEditingController(),
+  ];
+
+  @override
+  void dispose() {
+    _questionController.dispose();
+    for (final controller in _optionControllers) {
+      controller.dispose();
+    }
+    super.dispose();
+  }
+
+  bool get _canSubmit {
+    final question = _questionController.text.trim();
+    final options = _optionControllers
+        .map((controller) => controller.text.trim())
+        .where((text) => text.isNotEmpty)
+        .toList();
+    return question.isNotEmpty && options.length >= 2;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Padding(
+      padding: EdgeInsets.fromLTRB(
+        14,
+        12,
+        14,
+        14 + MediaQuery.of(context).viewInsets.bottom,
+      ),
+      child: Container(
+        padding: const EdgeInsets.all(14),
+        decoration: BoxDecoration(
+          color: Theme.of(context).colorScheme.surface,
+          borderRadius: BorderRadius.circular(20),
+        ),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text('Anket oluştur', style: Theme.of(context).textTheme.titleMedium),
+            const SizedBox(height: 10),
+            TextField(
+              controller: _questionController,
+              onChanged: (_) => setState(() {}),
+              decoration: const InputDecoration(
+                labelText: 'Soru',
+                border: OutlineInputBorder(),
+              ),
+            ),
+            const SizedBox(height: 10),
+            for (var i = 0; i < _optionControllers.length; i++) ...[
+              Row(
+                children: [
+                  Expanded(
+                    child: TextField(
+                      controller: _optionControllers[i],
+                      onChanged: (_) => setState(() {}),
+                      decoration: InputDecoration(
+                        labelText: 'Seçenek ${i + 1}',
+                        border: const OutlineInputBorder(),
+                      ),
+                    ),
+                  ),
+                  if (_optionControllers.length > 2)
+                    IconButton(
+                      onPressed: () {
+                        final removed = _optionControllers.removeAt(i);
+                        removed.dispose();
+                        setState(() {});
+                      },
+                      icon: const Icon(CupertinoIcons.minus_circle_fill),
+                    ),
+                ],
+              ),
+              const SizedBox(height: 8),
+            ],
+            TextButton.icon(
+              onPressed: _optionControllers.length >= 6
+                  ? null
+                  : () {
+                      _optionControllers.add(TextEditingController());
+                      setState(() {});
+                    },
+              icon: const Icon(CupertinoIcons.add),
+              label: const Text('Seçenek ekle'),
+            ),
+            const SizedBox(height: 8),
+            Row(
+              children: [
+                Expanded(
+                  child: OutlinedButton(
+                    onPressed: () => Navigator.of(context).pop(),
+                    child: const Text('Vazgeç'),
+                  ),
+                ),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: FilledButton(
+                    onPressed: !_canSubmit
+                        ? null
+                        : () {
+                            final draft = _PollDraft(
+                              question: _questionController.text.trim(),
+                              options: _optionControllers
+                                  .map((controller) => controller.text.trim())
+                                  .where((text) => text.isNotEmpty)
+                                  .toList(),
+                            );
+                            Navigator.of(context).pop(draft);
+                          },
+                    child: const Text('Gönder'),
+                  ),
+                ),
+              ],
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _PollMessageCard extends StatelessWidget {
+  const _PollMessageCard({
+    required this.payload,
+    required this.currentUserId,
+    required this.isMe,
+    required this.isVoting,
+    this.onVote,
+  });
+
+  final Map<String, dynamic> payload;
+  final String? currentUserId;
+  final bool isMe;
+  final bool isVoting;
+  final ValueChanged<String>? onVote;
+
+  @override
+  Widget build(BuildContext context) {
+    final question = (payload['question'] as String?)?.trim() ?? 'Anket';
+    final options = (payload['options'] as List?) ?? const <dynamic>[];
+    final parsedOptions = options
+        .whereType<Map>()
+        .map((raw) => raw.cast<String, dynamic>())
+        .toList();
+    final totalVotes = parsedOptions.fold<int>(
+      0,
+      (sum, option) =>
+          sum + (((option['voters'] as List?) ?? const <dynamic>[]).length),
+    );
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text(
+          question,
+          style: Theme.of(context).textTheme.titleSmall?.copyWith(
+                color: isMe ? Colors.white : null,
+                fontWeight: FontWeight.w700,
+              ),
+        ),
+        const SizedBox(height: 8),
+        for (final option in parsedOptions)
+          Padding(
+            padding: const EdgeInsets.only(bottom: 6),
+            child: _PollOptionTile(
+              option: option,
+              totalVotes: totalVotes,
+              currentUserId: currentUserId,
+              isMe: isMe,
+              isVoting: isVoting,
+              onTap: onVote,
+            ),
+          ),
+        Text(
+          '$totalVotes oy',
+          style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                color: isMe ? Colors.white70 : null,
+              ),
+        ),
+      ],
+    );
+  }
+}
+
+class _PollOptionTile extends StatelessWidget {
+  const _PollOptionTile({
+    required this.option,
+    required this.totalVotes,
+    required this.currentUserId,
+    required this.isMe,
+    required this.isVoting,
+    this.onTap,
+  });
+
+  final Map<String, dynamic> option;
+  final int totalVotes;
+  final String? currentUserId;
+  final bool isMe;
+  final bool isVoting;
+  final ValueChanged<String>? onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final id = (option['id'] as String?) ?? '';
+    final text = (option['text'] as String?) ?? 'Seçenek';
+    final voters = ((option['voters'] as List?) ?? const <dynamic>[])
+        .whereType<String>()
+        .toList();
+    final votes = voters.length;
+    final ratio = totalVotes > 0 ? votes / totalVotes : 0.0;
+    final voted = currentUserId != null && voters.contains(currentUserId);
+
+    return InkWell(
+      onTap: (id.isEmpty || isVoting || onTap == null) ? null : () => onTap!(id),
+      borderRadius: BorderRadius.circular(10),
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 9),
+        decoration: BoxDecoration(
+          color: isMe
+              ? Colors.white.withValues(alpha: 0.14)
+              : Colors.black.withValues(alpha: 0.06),
+          borderRadius: BorderRadius.circular(10),
+          border: voted
+              ? Border.all(color: const Color(0xFF25D366), width: 1.2)
+              : null,
+        ),
+        child: Stack(
+          children: [
+            if (ratio > 0)
+              Positioned.fill(
+                child: FractionallySizedBox(
+                  widthFactor: ratio,
+                  alignment: Alignment.centerLeft,
+                  child: Container(
+                    decoration: BoxDecoration(
+                      color: const Color(0xFF25D366).withValues(alpha: 0.18),
+                      borderRadius: BorderRadius.circular(8),
+                    ),
+                  ),
+                ),
+              ),
+            Row(
+              children: [
+                Expanded(
+                  child: Text(
+                    text,
+                    style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+                          color: isMe ? Colors.white : null,
+                        ),
+                  ),
+                ),
+                if (isVoting)
+                  const SizedBox(
+                    width: 14,
+                    height: 14,
+                    child: CircularProgressIndicator(strokeWidth: 2),
+                  )
+                else ...[
+                  if (voted)
+                    const Icon(
+                      CupertinoIcons.check_mark_circled_solid,
+                      size: 16,
+                      color: Color(0xFF25D366),
+                    ),
+                  const SizedBox(width: 6),
+                  Text(
+                    '$votes',
+                    style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                          color: isMe ? Colors.white70 : null,
+                        ),
+                  ),
+                ],
+              ],
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+enum _CapturedMediaType { image, video }
+
+class _CapturedMediaResult {
+  const _CapturedMediaResult({required this.file, required this.type});
+
+  final File file;
+  final _CapturedMediaType type;
+}
+
+enum _CameraCaptureMode { photo, video }
+
+class _ChatCameraPage extends StatefulWidget {
+  const _ChatCameraPage();
+
+  @override
+  State<_ChatCameraPage> createState() => _ChatCameraPageState();
+}
+
+class _ChatCameraPageState extends State<_ChatCameraPage>
+    with WidgetsBindingObserver {
+  CameraController? _controller;
+  List<CameraDescription> _cameras = <CameraDescription>[];
+  int _cameraIndex = 0;
+  FlashMode _flashMode = FlashMode.off;
+  _CameraCaptureMode _mode = _CameraCaptureMode.photo;
+  bool _initializing = true;
+  bool _recording = false;
+  bool _working = false;
+  List<AssetEntity> _recentAssets = <AssetEntity>[];
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    unawaited(_bootstrap());
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    final controller = _controller;
+    if (controller == null || !controller.value.isInitialized) return;
+    if (state == AppLifecycleState.inactive ||
+        state == AppLifecycleState.paused) {
+      unawaited(controller.dispose());
+      _controller = null;
+      return;
+    }
+    if (state == AppLifecycleState.resumed) {
+      unawaited(_initializeController(_cameraIndex));
+    }
+  }
+
+  Future<void> _bootstrap() async {
+    try {
+      _cameras = await availableCameras();
+      if (_cameras.isNotEmpty) {
+        await _initializeController(0);
+      }
+      await _loadRecentAssets();
+    } finally {
+      if (mounted) setState(() => _initializing = false);
+    }
+  }
+
+  Future<void> _initializeController(int cameraIndex) async {
+    if (_cameras.isEmpty) return;
+    final old = _controller;
+    if (old != null) {
+      await old.dispose();
+    }
+    final index = cameraIndex.clamp(0, _cameras.length - 1);
+    final controller = CameraController(
+      _cameras[index],
+      ResolutionPreset.high,
+      enableAudio: true,
+    );
+    await controller.initialize();
+    await controller.setFlashMode(_flashMode);
+    if (!mounted) {
+      await controller.dispose();
+      return;
+    }
+    setState(() {
+      _cameraIndex = index;
+      _controller = controller;
+    });
+  }
+
+  Future<void> _loadRecentAssets() async {
+    final permission = await PhotoManager.requestPermissionExtend();
+    if (!permission.isAuth && !permission.hasAccess) return;
+    final paths = await PhotoManager.getAssetPathList(
+      type: RequestType.common,
+      hasAll: true,
+      filterOption: FilterOptionGroup(
+        imageOption: const FilterOption(sizeConstraint: SizeConstraint()),
+        videoOption: const FilterOption(sizeConstraint: SizeConstraint()),
+        orders: [const OrderOption(type: OrderOptionType.createDate, asc: false)],
+      ),
+    );
+    if (paths.isEmpty) return;
+    final assets = await paths.first.getAssetListPaged(page: 0, size: 24);
+    if (!mounted) return;
+    setState(() => _recentAssets = assets);
+  }
+
+  Future<void> _captureOrToggleVideo() async {
+    final controller = _controller;
+    if (_working || controller == null || !controller.value.isInitialized) {
+      return;
+    }
+    setState(() => _working = true);
+    try {
+      if (_mode == _CameraCaptureMode.photo) {
+        final file = await controller.takePicture();
+        if (!mounted) return;
+        Navigator.of(context).pop(
+          _CapturedMediaResult(
+            file: File(file.path),
+            type: _CapturedMediaType.image,
+          ),
+        );
+        return;
+      }
+
+      if (!_recording) {
+        await controller.startVideoRecording();
+        if (!mounted) return;
+        setState(() => _recording = true);
+      } else {
+        final file = await controller.stopVideoRecording();
+        if (!mounted) return;
+        Navigator.of(context).pop(
+          _CapturedMediaResult(
+            file: File(file.path),
+            type: _CapturedMediaType.video,
+          ),
+        );
+      }
+    } catch (_) {
+      if (mounted) {
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(const SnackBar(content: Text('Kamera işlemi başarısız oldu.')));
+      }
+    } finally {
+      if (mounted) {
+        setState(() => _working = false);
+      }
+    }
+  }
+
+  Future<void> _toggleFlash() async {
+    final controller = _controller;
+    if (controller == null || !controller.value.isInitialized) return;
+    final modes = <FlashMode>[FlashMode.off, FlashMode.auto, FlashMode.always];
+    final currentIndex = modes.indexOf(_flashMode);
+    final nextMode = modes[(currentIndex + 1) % modes.length];
+    try {
+      await controller.setFlashMode(nextMode);
+      if (!mounted) return;
+      setState(() => _flashMode = nextMode);
+    } catch (_) {
+      // Ignore unsupported flash mode.
+    }
+  }
+
+  Future<void> _switchCamera() async {
+    if (_cameras.length < 2) return;
+    final next = (_cameraIndex + 1) % _cameras.length;
+    await _initializeController(next);
+  }
+
+  Future<void> _pickRecentAsset(AssetEntity asset) async {
+    final file = await asset.file;
+    if (!mounted || file == null) return;
+    final isVideo = asset.type == AssetType.video;
+    Navigator.of(context).pop(
+      _CapturedMediaResult(
+        file: file,
+        type: isVideo ? _CapturedMediaType.video : _CapturedMediaType.image,
+      ),
+    );
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    unawaited(_controller?.dispose());
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final controller = _controller;
+    final previewReady = controller != null && controller.value.isInitialized;
+
+    return Scaffold(
+      backgroundColor: Colors.black,
+      body: Stack(
+        fit: StackFit.expand,
+        children: [
+          if (previewReady)
+            CameraPreview(controller)
+          else
+            const Center(child: CircularProgressIndicator()),
+          SafeArea(
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 12),
+              child: Row(
+                children: [
+                  IconButton(
+                    onPressed: () => Navigator.of(context).pop(),
+                    icon: const Icon(CupertinoIcons.xmark, color: Colors.white),
+                  ),
+                  const Spacer(),
+                  IconButton(
+                    onPressed: _toggleFlash,
+                    icon: Icon(
+                      switch (_flashMode) {
+                        FlashMode.auto => CupertinoIcons.bolt_badge_a_fill,
+                        FlashMode.always => CupertinoIcons.bolt_fill,
+                        _ => CupertinoIcons.bolt_slash_fill,
+                      },
+                      color: Colors.white,
+                    ),
+                  ),
+                  IconButton(
+                    onPressed: _switchCamera,
+                    icon: const Icon(
+                      CupertinoIcons.camera_rotate_fill,
+                      color: Colors.white,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+          Positioned(
+            left: 0,
+            right: 0,
+            bottom: 0,
+            child: SafeArea(
+              top: false,
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  SizedBox(
+                    height: 62,
+                    child: ListView.separated(
+                      padding: const EdgeInsets.symmetric(horizontal: 10),
+                      scrollDirection: Axis.horizontal,
+                      itemCount: _recentAssets.length,
+                      separatorBuilder: (_, __) => const SizedBox(width: 6),
+                      itemBuilder: (context, index) {
+                        final asset = _recentAssets[index];
+                        return GestureDetector(
+                          onTap: () => unawaited(_pickRecentAsset(asset)),
+                          child: ClipRRect(
+                            borderRadius: BorderRadius.circular(8),
+                            child: _AssetThumb(asset: asset),
+                          ),
+                        );
+                      },
+                    ),
+                  ),
+                  const SizedBox(height: 12),
+                  Row(
+                    mainAxisAlignment: MainAxisAlignment.center,
+                    children: [
+                      const SizedBox(width: 60),
+                      GestureDetector(
+                        onTap: () => unawaited(_captureOrToggleVideo()),
+                        child: Container(
+                          width: 76,
+                          height: 76,
+                          decoration: BoxDecoration(
+                            shape: BoxShape.circle,
+                            border: Border.all(color: Colors.white, width: 5),
+                            color: _recording
+                                ? const Color(0xFFE53935)
+                                : Colors.transparent,
+                          ),
+                          child: Center(
+                            child: Container(
+                              width: _recording ? 24 : 62,
+                              height: _recording ? 24 : 62,
+                              decoration: BoxDecoration(
+                                color: _recording
+                                    ? Colors.white
+                                    : const Color(0xFFEDEDED),
+                                borderRadius: BorderRadius.circular(
+                                  _recording ? 6 : 40,
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 60),
+                    ],
+                  ),
+                  const SizedBox(height: 10),
+                  Row(
+                    mainAxisAlignment: MainAxisAlignment.center,
+                    children: [
+                      _ModePill(
+                        label: 'PHOTO',
+                        selected: _mode == _CameraCaptureMode.photo,
+                        onTap: () => setState(() {
+                          _mode = _CameraCaptureMode.photo;
+                          _recording = false;
+                        }),
+                      ),
+                      const SizedBox(width: 8),
+                      _ModePill(
+                        label: 'VIDEO',
+                        selected: _mode == _CameraCaptureMode.video,
+                        onTap: () => setState(() => _mode = _CameraCaptureMode.video),
+                      ),
+                    ],
+                  ),
+                ],
+              ),
+            ),
+          ),
+          if (_initializing)
+            const IgnorePointer(
+              child: Center(child: CircularProgressIndicator()),
+            ),
+        ],
+      ),
+    );
+  }
+}
+
+class _ModePill extends StatelessWidget {
+  const _ModePill({
+    required this.label,
+    required this.selected,
+    required this.onTap,
+  });
+
+  final String label;
+  final bool selected;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    return GestureDetector(
+      onTap: onTap,
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+        decoration: BoxDecoration(
+          color: selected ? const Color(0xFF25D366) : Colors.black45,
+          borderRadius: BorderRadius.circular(999),
+        ),
+        child: Text(
+          label,
+          style: const TextStyle(
+            color: Colors.white,
+            fontWeight: FontWeight.w700,
+            fontSize: 12,
+            letterSpacing: 0.4,
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _AssetThumb extends StatelessWidget {
+  const _AssetThumb({required this.asset});
+
+  final AssetEntity asset;
+
+  @override
+  Widget build(BuildContext context) {
+    return FutureBuilder<Uint8List?>(
+      future: asset.thumbnailDataWithSize(const ThumbnailSize(160, 160)),
+      builder: (context, snapshot) {
+        final bytes = snapshot.data;
+        if (bytes == null) {
+          return Container(
+            width: 56,
+            height: 56,
+            color: Colors.white10,
+          );
+        }
+        return Image.memory(
+          bytes,
+          width: 56,
+          height: 56,
+          fit: BoxFit.cover,
+          gaplessPlayback: true,
+        );
+      },
     );
   }
 }

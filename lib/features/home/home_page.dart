@@ -34,8 +34,8 @@ class _HomePageState extends State<HomePage> {
                 title: 'Günaydın, ${appRepository.student.name}',
                 subtitle: '',
                 badges: const [
-                  HeroCardBadge(label: 'Bugun 2 dersin var'),
-                  HeroCardBadge(
+                  _HeroCardWhiteBadge(label: 'Bugun 2 dersin var'),
+                  _HeroCardWhiteBadge(
                     label: '3 sinav yaklasiyor',
                     variant: TagBadgeVariant.accent,
                   ),
@@ -51,7 +51,7 @@ class _HomePageState extends State<HomePage> {
                   .take(2)
                   .map(
                     (item) => Padding(
-                      padding: const EdgeInsets.only(bottom: 14),
+                      padding: const EdgeInsets.only(bottom: 7),
                       child: ScheduleCard(
                         item: item,
                         onTap: () => Navigator.of(context).push(
@@ -206,6 +206,42 @@ class _HomePageState extends State<HomePage> {
           ),
         ),
       ],
+    );
+  }
+}
+
+class _HeroCardWhiteBadge extends StatelessWidget {
+  const _HeroCardWhiteBadge({
+    required this.label,
+    this.variant = TagBadgeVariant.unread,
+  });
+
+  final String label;
+  final TagBadgeVariant variant;
+
+  @override
+  Widget build(BuildContext context) {
+    final bgColor = switch (variant) {
+      TagBadgeVariant.accent => AppColors.teal.withValues(alpha: 0.16),
+      TagBadgeVariant.unread => AppColors.sunrise.withValues(alpha: 0.18),
+      TagBadgeVariant.warning => AppColors.coral.withValues(alpha: 0.16),
+      TagBadgeVariant.success => const Color(0x1425B86F),
+      TagBadgeVariant.neutral => const Color(0x14263B53),
+    };
+
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+      decoration: BoxDecoration(
+        color: bgColor,
+        borderRadius: BorderRadius.circular(999),
+      ),
+      child: Text(
+        label,
+        style: Theme.of(context).textTheme.labelMedium?.copyWith(
+          color: Colors.white,
+          fontWeight: FontWeight.w600,
+        ),
+      ),
     );
   }
 }

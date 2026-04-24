@@ -7,6 +7,7 @@ import '../../widgets/hero_card.dart';
 import '../../widgets/schedule_card.dart';
 import '../../widgets/tag_badge.dart';
 import 'academic_calendar_page.dart';
+import 'exam_dates_page.dart';
 import 'schedule_detail_page.dart';
 
 class SchedulePage extends StatefulWidget {
@@ -40,15 +41,18 @@ class _SchedulePageState extends State<SchedulePage> {
           padding: const EdgeInsets.fromLTRB(0, 16, 0, 120),
           sliver: SliverList(
             delegate: SliverChildListDelegate([
-              const HeroCard(
-                compact: true,
-                title: 'Program',
-                subtitle:
-                    'Haftalik ders akışı, sinav takvimi ve akademik ajanda tek yerde.',
+              Text(
+                'Program',
+                style: Theme.of(context).textTheme.headlineSmall?.copyWith(
+                  fontWeight: FontWeight.w700,
+                ),
+              ),
+              const SizedBox(height: 10),
+              const _HeaderBadgeRow(
                 badges: [
-                  HeroCardBadge(label: 'Bu hafta 8 oturum'),
+                  HeroCardBadge(label: '8 oturum'),
                   HeroCardBadge(
-                    label: '1 sinav eklendi',
+                    label: '1 sınav',
                     variant: TagBadgeVariant.accent,
                   ),
                 ],
@@ -68,13 +72,8 @@ class _SchedulePageState extends State<SchedulePage> {
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
                             Text(
-                              'Akademik Takvim',
+                              'Akademik',
                               style: Theme.of(context).textTheme.titleMedium,
-                            ),
-                            const SizedBox(height: 6),
-                            Text(
-                              'Donem tarihleri ve önemli araliklar',
-                              style: Theme.of(context).textTheme.bodyMedium,
                             ),
                           ],
                         ),
@@ -84,19 +83,21 @@ class _SchedulePageState extends State<SchedulePage> {
                   const SizedBox(width: 12),
                   Expanded(
                     child: GlassCard(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Text(
-                            'Sinav Tarihleri',
-                            style: Theme.of(context).textTheme.titleMedium,
+                      child: InkWell(
+                        onTap: () => Navigator.of(context).push(
+                          MaterialPageRoute(
+                            builder: (_) => const ExamDatesPage(),
                           ),
-                          const SizedBox(height: 6),
-                          Text(
-                            '12-19 Mayis ara sinav haftasi',
-                            style: Theme.of(context).textTheme.bodyMedium,
-                          ),
-                        ],
+                        ),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              'Sınavlar',
+                              style: Theme.of(context).textTheme.titleMedium,
+                            ),
+                          ],
+                        ),
                       ),
                     ),
                   ),
@@ -122,7 +123,7 @@ class _SchedulePageState extends State<SchedulePage> {
               const SizedBox(height: 18),
               ...visibleSchedules.map(
                 (item) => Padding(
-                  padding: const EdgeInsets.only(bottom: 14),
+                  padding: const EdgeInsets.only(bottom: 7),
                   child: ScheduleCard(
                     item: item,
                     onTap: () => Navigator.of(context).push(
@@ -145,5 +146,16 @@ class _SchedulePageState extends State<SchedulePage> {
         ),
       ],
     );
+  }
+}
+
+class _HeaderBadgeRow extends StatelessWidget {
+  const _HeaderBadgeRow({required this.badges});
+
+  final List<Widget> badges;
+
+  @override
+  Widget build(BuildContext context) {
+    return Wrap(spacing: 8, runSpacing: 8, children: badges);
   }
 }

@@ -29,7 +29,9 @@ class CustomBottomNav extends StatelessWidget {
         ? const Color(0xFF0B2B35)
         : const Color(0xFF004A55);
     final selectedText = isDark ? AppColors.offWhite : AppColors.ink;
-    final unselectedText = Colors.white.withValues(alpha: 0.9);
+    final unselectedText = isDark
+        ? AppColors.mist.withValues(alpha: 0.84)
+        : Colors.white.withValues(alpha: 0.9);
 
     final items = <_NavItemData>[
       const _NavItemData(
@@ -81,7 +83,11 @@ class CustomBottomNav extends StatelessWidget {
             decoration: BoxDecoration(
               color: background,
               borderRadius: BorderRadius.circular(999),
-              border: Border.all(color: Colors.white.withValues(alpha: 0.18)),
+              border: Border.all(
+                color: isDark
+                    ? const Color(0x40657D95)
+                    : Colors.white.withValues(alpha: 0.18),
+              ),
               boxShadow: [
                 BoxShadow(
                   color: Colors.black.withValues(alpha: isDark ? 0.36 : 0.22),
@@ -135,23 +141,34 @@ class CustomBottomNav extends StatelessWidget {
                               gradient: LinearGradient(
                                 begin: Alignment.topLeft,
                                 end: Alignment.bottomRight,
-                                colors: [
-                                  Colors.white.withValues(alpha: 0.92),
-                                  Colors.white.withValues(alpha: 0.7),
-                                ],
+                                colors: isDark
+                                    ? const [
+                                        Color(0xCC2A3A54),
+                                        Color(0xB824334A),
+                                      ]
+                                    : [
+                                        Colors.white.withValues(alpha: 0.92),
+                                        Colors.white.withValues(alpha: 0.7),
+                                      ],
                               ),
                               borderRadius: BorderRadius.circular(999),
                               border: Border.all(
-                                color: Colors.white.withValues(alpha: 0.82),
+                                color: isDark
+                                    ? const Color(0x668BA1B8)
+                                    : Colors.white.withValues(alpha: 0.82),
                               ),
                               boxShadow: [
                                 BoxShadow(
-                                  color: Colors.black.withValues(alpha: 0.11),
+                                  color: Colors.black.withValues(
+                                    alpha: isDark ? 0.18 : 0.11,
+                                  ),
                                   blurRadius: 14,
                                   offset: const Offset(0, 6),
                                 ),
                                 BoxShadow(
-                                  color: AppColors.teal.withValues(alpha: 0.12),
+                                  color: AppColors.teal.withValues(
+                                    alpha: isDark ? 0.06 : 0.12,
+                                  ),
                                   blurRadius: 22,
                                   offset: const Offset(0, 10),
                                 ),

@@ -146,6 +146,7 @@ class ScheduleItem {
     required this.ects,
     required this.examSummary,
     required this.letter,
+    this.startsAt,
   });
 
   final String course;
@@ -158,6 +159,7 @@ class ScheduleItem {
   final String ects;
   final String examSummary;
   final String letter;
+  final DateTime? startsAt;
 
   factory ScheduleItem.fromJson(Map<String, dynamic> json) {
     return ScheduleItem(
@@ -171,6 +173,7 @@ class ScheduleItem {
       ects: json['ects'] as String,
       examSummary: json['examSummary'] as String,
       letter: json['letter'] as String,
+      startsAt: DateTime.tryParse((json['startsAt'] as String?) ?? ''),
     );
   }
 
@@ -186,6 +189,7 @@ class ScheduleItem {
       'ects': ects,
       'examSummary': examSummary,
       'letter': letter,
+      'startsAt': startsAt?.toIso8601String(),
     };
   }
 }
@@ -202,6 +206,7 @@ class AssignmentItem {
     required this.submissionNote,
     required this.isCompleted,
     required this.isOverdue,
+    this.deadlineAt,
   });
 
   final String title;
@@ -214,6 +219,7 @@ class AssignmentItem {
   final String? submissionNote;
   final bool isCompleted;
   final bool isOverdue;
+  final DateTime? deadlineAt;
 
   AssignmentItem copyWith({
     String? timeLeft,
@@ -222,6 +228,7 @@ class AssignmentItem {
     String? submissionNote,
     bool? isCompleted,
     bool? isOverdue,
+    DateTime? deadlineAt,
   }) {
     return AssignmentItem(
       title: title,
@@ -234,6 +241,7 @@ class AssignmentItem {
       submissionNote: submissionNote ?? this.submissionNote,
       isCompleted: isCompleted ?? this.isCompleted,
       isOverdue: isOverdue ?? this.isOverdue,
+      deadlineAt: deadlineAt ?? this.deadlineAt,
     );
   }
 
@@ -249,6 +257,7 @@ class AssignmentItem {
       submissionNote: json['submissionNote'] as String?,
       isCompleted: json['isCompleted'] as bool,
       isOverdue: json['isOverdue'] as bool,
+      deadlineAt: DateTime.tryParse((json['deadlineAt'] as String?) ?? ''),
     );
   }
 
@@ -264,6 +273,7 @@ class AssignmentItem {
       'submissionNote': submissionNote,
       'isCompleted': isCompleted,
       'isOverdue': isOverdue,
+      'deadlineAt': deadlineAt?.toIso8601String(),
     };
   }
 }
@@ -275,6 +285,7 @@ class AnnouncementItem {
     required this.scope,
     required this.date,
     required this.isNew,
+    this.publishedAt,
   });
 
   final String title;
@@ -282,6 +293,7 @@ class AnnouncementItem {
   final ScopeType scope;
   final String date;
   final bool isNew;
+  final DateTime? publishedAt;
 
   factory AnnouncementItem.fromJson(Map<String, dynamic> json) {
     return AnnouncementItem(
@@ -290,6 +302,7 @@ class AnnouncementItem {
       scope: scopeTypeFromString(json['scope'] as String),
       date: json['date'] as String,
       isNew: json['isNew'] as bool,
+      publishedAt: DateTime.tryParse((json['publishedAt'] as String?) ?? ''),
     );
   }
 
@@ -300,6 +313,7 @@ class AnnouncementItem {
       'scope': scope.name,
       'date': date,
       'isNew': isNew,
+      'publishedAt': publishedAt?.toIso8601String(),
     };
   }
 }
@@ -309,22 +323,38 @@ class CalendarEvent {
     required this.title,
     required this.range,
     required this.color,
+    this.startsAt,
+    this.endsAt,
+    this.eventType,
   });
 
   final String title;
   final String range;
   final Color color;
+  final DateTime? startsAt;
+  final DateTime? endsAt;
+  final String? eventType;
 
   factory CalendarEvent.fromJson(Map<String, dynamic> json) {
     return CalendarEvent(
       title: json['title'] as String,
       range: json['range'] as String,
       color: colorFromJson(json['color']),
+      startsAt: DateTime.tryParse((json['startsAt'] as String?) ?? ''),
+      endsAt: DateTime.tryParse((json['endsAt'] as String?) ?? ''),
+      eventType: json['eventType'] as String?,
     );
   }
 
   Map<String, dynamic> toJson() {
-    return {'title': title, 'range': range, 'color': colorToJson(color)};
+    return {
+      'title': title,
+      'range': range,
+      'color': colorToJson(color),
+      'startsAt': startsAt?.toIso8601String(),
+      'endsAt': endsAt?.toIso8601String(),
+      'eventType': eventType,
+    };
   }
 }
 
@@ -427,6 +457,8 @@ class ChatMessage {
     required this.isMe,
     this.replyTo,
     this.attachment,
+    this.messageType = 'text',
+    this.payload,
     this.isSystem = false,
     this.createdAt,
     this.sendStatus = ChatSendStatus.sent,
@@ -442,6 +474,8 @@ class ChatMessage {
   final bool isMe;
   final String? replyTo;
   final String? attachment;
+  final String messageType;
+  final Map<String, dynamic>? payload;
   final bool isSystem;
   final DateTime? createdAt;
   final ChatSendStatus sendStatus;
@@ -457,6 +491,8 @@ class ChatMessage {
     bool? isMe,
     String? replyTo,
     String? attachment,
+    String? messageType,
+    Map<String, dynamic>? payload,
     bool? isSystem,
     DateTime? createdAt,
     ChatSendStatus? sendStatus,
@@ -472,6 +508,8 @@ class ChatMessage {
       isMe: isMe ?? this.isMe,
       replyTo: replyTo ?? this.replyTo,
       attachment: attachment ?? this.attachment,
+      messageType: messageType ?? this.messageType,
+      payload: payload ?? this.payload,
       isSystem: isSystem ?? this.isSystem,
       createdAt: createdAt ?? this.createdAt,
       sendStatus: sendStatus ?? this.sendStatus,
@@ -490,6 +528,8 @@ class ChatMessage {
       isMe: json['isMe'] as bool,
       replyTo: json['replyTo'] as String?,
       attachment: json['attachment'] as String?,
+      messageType: (json['messageType'] as String?) ?? 'text',
+      payload: (json['payload'] as Map?)?.cast<String, dynamic>(),
       isSystem: json['isSystem'] as bool? ?? false,
       createdAt: DateTime.tryParse((json['createdAt'] as String?) ?? ''),
       sendStatus: chatSendStatusFromString(json['sendStatus'] as String?),
@@ -508,6 +548,8 @@ class ChatMessage {
       'isMe': isMe,
       'replyTo': replyTo,
       'attachment': attachment,
+      'messageType': messageType,
+      'payload': payload,
       'isSystem': isSystem,
       'createdAt': createdAt?.toIso8601String(),
       'sendStatus': sendStatus.name,

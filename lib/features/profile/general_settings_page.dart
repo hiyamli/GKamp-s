@@ -1,6 +1,7 @@
 import 'package:flutter/cupertino.dart';
 import 'package:flutter/material.dart';
 
+import '../../core/media/media_settings_service.dart';
 import '../../widgets/campus_scaffold.dart';
 import '../../widgets/glass_card.dart';
 import '../../widgets/hero_card.dart';
@@ -13,10 +14,27 @@ class GeneralSettingsPage extends StatefulWidget {
 }
 
 class _GeneralSettingsPageState extends State<GeneralSettingsPage> {
-  bool lowDataMode = false;
+  bool autoDownloadMedia = true;
   bool wifiOnlyDownloads = true;
+  bool savePhotosVideosToGallery = false;
   String language = 'Turkce';
   String weekStarts = 'Pazartesi';
+
+  @override
+  void initState() {
+    super.initState();
+    _loadMediaSettings();
+  }
+
+  Future<void> _loadMediaSettings() async {
+    final settings = await MediaSettingsService.load();
+    if (!mounted) return;
+    setState(() {
+      autoDownloadMedia = settings.autoDownloadMedia;
+      wifiOnlyDownloads = settings.wifiOnlyDownloads;
+      savePhotosVideosToGallery = settings.savePhotosVideosToGallery;
+    });
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -34,18 +52,30 @@ class _GeneralSettingsPageState extends State<GeneralSettingsPage> {
                   badges: [HeroCardBadge(label: 'Uygulama tercihleri')],
                 ),
                 const SizedBox(height: 18),
-                _toggle(
-                  context,
-                  'Dusuk veri modu',
-                  lowDataMode,
-                  (value) => setState(() => lowDataMode = value),
-                ),
+                _toggle(context, 'Medyayi otomatik indir', autoDownloadMedia, (
+                  value,
+                ) async {
+                  setState(() => autoDownloadMedia = value);
+                  await MediaSettingsService.setAutoDownloadMedia(value);
+                }),
+                const SizedBox(height: 10),
+                _toggle(context, 'Sadece Wi-Fi ile indir', wifiOnlyDownloads, (
+                  value,
+                ) async {
+                  setState(() => wifiOnlyDownloads = value);
+                  await MediaSettingsService.setWifiOnlyDownloads(value);
+                }),
                 const SizedBox(height: 10),
                 _toggle(
                   context,
-                  'Sadece Wi-Fi ile indir',
-                  wifiOnlyDownloads,
-                  (value) => setState(() => wifiOnlyDownloads = value),
+                  'Foto ve videolari galeriye kaydet',
+                  savePhotosVideosToGallery,
+                  (value) async {
+                    setState(() => savePhotosVideosToGallery = value);
+                    await MediaSettingsService.setSavePhotosVideosToGallery(
+                      value,
+                    );
+                  },
                 ),
                 const SizedBox(height: 10),
                 _dropdown(context, 'Dil', language, const [

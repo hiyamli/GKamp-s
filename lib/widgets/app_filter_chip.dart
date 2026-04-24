@@ -17,6 +17,8 @@ class AppFilterChip extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+
     return GestureDetector(
       onTap: onTap,
       child: AnimatedContainer(
@@ -24,14 +26,23 @@ class AppFilterChip extends StatelessWidget {
         padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
         decoration: BoxDecoration(
           color: selected
-              ? AppColors.ink
-              : Colors.white.withValues(alpha: 0.55),
+              ? (isDark
+                    ? AppColors.teal.withValues(alpha: 0.82)
+                    : AppColors.ink)
+              : (isDark
+                    ? AppColors.strongGlass(true)
+                    : Colors.white.withValues(alpha: 0.55)),
           borderRadius: AppRadius.pill,
+          border: isDark ? Border.all(color: const Color(0x335D6F86)) : null,
         ),
         child: Text(
           label,
           style: Theme.of(context).textTheme.labelLarge!.copyWith(
-            color: selected ? Colors.white : AppColors.ink,
+            color: selected
+                ? Colors.white
+                : (isDark
+                      ? AppColors.textPrimary(true).withValues(alpha: 0.92)
+                      : AppColors.ink),
           ),
         ),
       ),
