@@ -19,8 +19,8 @@ class AcademicCalendarPage extends StatelessWidget {
               delegate: SliverChildListDelegate([
                 const HeroCard(
                   title: 'Akademik Takvim',
-                  subtitle: 'Donemin kritik tarihleri ve zaman araliklari.',
-                  badges: [HeroCardBadge(label: '3 önemli baslik')],
+                  subtitle: '',
+                  badges: [HeroCardBadge(label: '3 başlık')],
                 ),
                 const SizedBox(height: 18),
                 ...appRepository.calendarEvents.map(

@@ -28,7 +28,7 @@ class FloatingIconButton extends StatelessWidget {
       children: [
         Material(
           color: isDark
-              ? Colors.white.withValues(alpha: opacity ?? 0.18)
+              ? AppColors.strongGlass(true).withValues(alpha: opacity ?? 0.82)
               : Colors.white.withValues(alpha: opacity ?? 0.66),
           borderRadius: AppRadius.card20,
           child: InkWell(
@@ -37,7 +37,11 @@ class FloatingIconButton extends StatelessWidget {
             child: SizedBox(
               width: size,
               height: size,
-              child: Icon(icon, color: AppColors.ink, size: 20),
+              child: Icon(
+                icon,
+                color: isDark ? AppColors.offWhite : AppColors.ink,
+                size: 20,
+              ),
             ),
           ),
         ),

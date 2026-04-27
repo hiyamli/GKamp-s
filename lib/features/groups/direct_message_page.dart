@@ -9,7 +9,6 @@ import '../../core/supabase/supabase_service.dart';
 import '../../theme/colors.dart';
 import '../../widgets/campus_scaffold.dart';
 import '../../widgets/glass_card.dart';
-import '../../widgets/hero_card.dart';
 import '../../widgets/input_field.dart';
 import '../../widgets/primary_button.dart';
 
@@ -98,6 +97,7 @@ class _DirectMessagePageState extends State<DirectMessagePage> {
 
   @override
   Widget build(BuildContext context) {
+    final keyboardInset = MediaQuery.of(context).viewInsets.bottom;
     final students = appRepository.students
         .where(
           (student) =>
@@ -107,94 +107,103 @@ class _DirectMessagePageState extends State<DirectMessagePage> {
         .toList();
 
     return CampusScaffold(
-      body: CustomScrollView(
-        slivers: [
-          SliverPadding(
-            padding: const EdgeInsets.fromLTRB(0, 28, 0, 40),
-            sliver: SliverList(
-              delegate: SliverChildListDelegate([
-                const HeroCard(
-                  title: 'Direkt Mesaj Baslat',
-                  subtitle:
-                      'Kişi secip ilk mesaji ayni ekrandan gönderebilirsin.',
-                  badges: [HeroCardBadge(label: 'Hizli DM')],
-                ),
-                const SizedBox(height: 18),
-                if (_loadingStudents && students.isEmpty)
-                  const Padding(
-                    padding: EdgeInsets.symmetric(vertical: 10),
-                    child: GlassCard(
-                      child: Row(
-                        children: [
-                          SizedBox(
-                            width: 16,
-                            height: 16,
-                            child: CircularProgressIndicator(strokeWidth: 2),
-                          ),
-                          SizedBox(width: 10),
-                          Expanded(child: Text('Kişiler yükleniyor...')),
-                        ],
-                      ),
-                    ),
-                  )
-                else if (students.isEmpty)
-                  const Padding(
-                    padding: EdgeInsets.symmetric(vertical: 10),
-                    child: GlassCard(
-                      child: Text(
-                        'Mesaj gönderebileceğin başka kullanıcı bulunamadı.',
-                      ),
-                    ),
-                  )
-                else
-                  ...students.map(
-                    (student) => Padding(
-                      padding: const EdgeInsets.only(bottom: 10),
-                      child: GestureDetector(
-                        onTap: () => setState(
-                          () => selectedStudentNumber = student.number,
-                        ),
-                        child: GlassCard(
-                          child: Row(
-                            children: [
-                              const Icon(CupertinoIcons.person_crop_circle),
-                              const SizedBox(width: 12),
-                              Expanded(
-                                child: Text(
-                                  '${student.name} • ${student.role}',
-                                ),
-                              ),
-                              IgnorePointer(
-                                child: Checkbox(
-                                  value:
-                                      selectedStudentNumber == student.number,
-                                  onChanged: (_) {},
-                                ),
-                              ),
-                            ],
-                          ),
-                        ),
-                      ),
-                    ),
-                  ),
-                const SizedBox(height: 10),
-                GlassCard(
-                  child: InputField(
-                    hint: 'Mesaj',
-                    icon: CupertinoIcons.chat_bubble_text_fill,
-                    controller: messageController,
-                    maxLines: 4,
-                  ),
-                ),
-                const SizedBox(height: 12),
-                PrimaryButton(
-                  label: 'Gönder',
-                  onTap: _loadingStudents ? null : _send,
-                ),
-              ]),
+      body: AnimatedPadding(
+        duration: const Duration(milliseconds: 180),
+        curve: Curves.easeOut,
+        padding: EdgeInsets.only(bottom: keyboardInset),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            const SizedBox(height: 28),
+            Text(
+              'Direkt Mesaj Başlat',
+              style: Theme.of(
+                context,
+              ).textTheme.headlineSmall?.copyWith(fontWeight: FontWeight.w700),
             ),
-          ),
-        ],
+            const SizedBox(height: 14),
+            Expanded(
+              child: ListView(
+                padding: const EdgeInsets.only(bottom: 8),
+                children: [
+                  if (_loadingStudents && students.isEmpty)
+                    const Padding(
+                      padding: EdgeInsets.symmetric(vertical: 10),
+                      child: GlassCard(
+                        child: Row(
+                          children: [
+                            SizedBox(
+                              width: 16,
+                              height: 16,
+                              child: CircularProgressIndicator(strokeWidth: 2),
+                            ),
+                            SizedBox(width: 10),
+                            Expanded(child: Text('Kişiler yükleniyor...')),
+                          ],
+                        ),
+                      ),
+                    )
+                  else if (students.isEmpty)
+                    const Padding(
+                      padding: EdgeInsets.symmetric(vertical: 10),
+                      child: GlassCard(
+                        child: Text(
+                          'Mesaj gönderebileceğin başka kullanıcı bulunamadı.',
+                        ),
+                      ),
+                    )
+                  else
+                    ...students.map(
+                      (student) => Padding(
+                        padding: const EdgeInsets.only(bottom: 10),
+                        child: GestureDetector(
+                          onTap: () => setState(
+                            () => selectedStudentNumber = student.number,
+                          ),
+                          child: GlassCard(
+                            child: Row(
+                              children: [
+                                const Icon(CupertinoIcons.person_crop_circle),
+                                const SizedBox(width: 12),
+                                Expanded(
+                                  child: Text(
+                                    '${student.name} • ${student.role}',
+                                  ),
+                                ),
+                                IgnorePointer(
+                                  child: Checkbox(
+                                    value:
+                                        selectedStudentNumber == student.number,
+                                    onChanged: (_) {},
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                ],
+              ),
+            ),
+            const SizedBox(height: 8),
+            GlassCard(
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+              child: InputField(
+                hint: 'Mesaj',
+                icon: CupertinoIcons.chat_bubble_text_fill,
+                controller: messageController,
+                maxLines: 1,
+              ),
+            ),
+            const SizedBox(height: 12),
+            PrimaryButton(
+              label: 'Gönder',
+              onTap: _loadingStudents ? null : _send,
+            ),
+            const SizedBox(height: 16),
+          ],
+        ),
       ),
     );
   }

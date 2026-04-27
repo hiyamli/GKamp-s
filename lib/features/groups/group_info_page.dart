@@ -27,6 +27,8 @@ class GroupInfoPage extends StatefulWidget {
 class _GroupInfoPageState extends State<GroupInfoPage> {
   late GroupItem group;
   final ImagePicker _imagePicker = ImagePicker();
+  String? _currentUserMembershipRole;
+  bool _memberActionInProgress = false;
 
   void _addSystemMessage(String text) {
     final existing =
@@ -63,13 +65,37 @@ class _GroupInfoPageState extends State<GroupInfoPage> {
   Future<void> _refreshMembers() async {
     await SupabaseService.refreshMessagesData();
     await SupabaseService.loadMembersForGroup(group.name);
+    final myRole = await SupabaseService.currentUserGroupMembershipRole(
+      group.name,
+    );
     if (!mounted) return;
     setState(() {
       group = appRepository.groups.firstWhere(
         (item) => item.name == group.name,
         orElse: () => group,
       );
+      _currentUserMembershipRole = myRole;
     });
+  }
+
+  bool get _isOwner => _currentUserMembershipRole == 'owner';
+
+  bool get _canManageMembers =>
+      _currentUserMembershipRole == 'owner' ||
+      _currentUserMembershipRole == 'admin';
+
+  bool _isCurrentUser(StudentOption member) {
+    final currentId = SupabaseService.currentUserId;
+    if (currentId != null && member.profileId == currentId) return true;
+    return member.number == appRepository.student.number;
+  }
+
+  String _membershipRoleLabel(StudentOption member) {
+    return switch ((member.membershipRole ?? 'member').toLowerCase()) {
+      'owner' => 'Kurucu',
+      'admin' => 'Yönetici',
+      _ => 'Üye',
+    };
   }
 
   void _syncGroupCount() {
@@ -307,6 +333,14 @@ class _GroupInfoPageState extends State<GroupInfoPage> {
 
   void _showAddPersonSheet() {
     if (group.isDirect) return;
+    if (!_canManageMembers) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Bu işlem için yönetici yetkisi gerekli.'),
+        ),
+      );
+      return;
+    }
     String? selectedNumber;
     showModalBottomSheet<void>(
       context: context,
@@ -404,6 +438,120 @@ class _GroupInfoPageState extends State<GroupInfoPage> {
         ),
       ),
     );
+  }
+
+  Future<void> _showMemberActions(StudentOption member) async {
+    if (!_canManageMembers || _isCurrentUser(member)) return;
+    if (_memberActionInProgress) return;
+
+    final role = (member.membershipRole ?? 'member').toLowerCase();
+    final canPromote = _isOwner && role != 'owner' && role != 'admin';
+    final canDemote = _isOwner && role == 'admin';
+    final canRemove = role != 'owner';
+
+    if (!canPromote && !canDemote && !canRemove) return;
+
+    final action = await showModalBottomSheet<String>(
+      context: context,
+      builder: (context) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            if (canPromote)
+              ListTile(
+                leading: const Icon(
+                  CupertinoIcons.person_crop_circle_badge_plus,
+                ),
+                title: const Text('Yönetici Yap'),
+                onTap: () => Navigator.of(context).pop('promote'),
+              ),
+            if (canDemote)
+              ListTile(
+                leading: const Icon(
+                  CupertinoIcons.person_crop_circle_badge_minus,
+                ),
+                title: const Text('Yönetici Yetkisini Al'),
+                onTap: () => Navigator.of(context).pop('demote'),
+              ),
+            if (canRemove)
+              ListTile(
+                leading: const Icon(
+                  CupertinoIcons.person_crop_circle_badge_xmark,
+                ),
+                title: const Text('Gruptan Çıkar'),
+                onTap: () => Navigator.of(context).pop('remove'),
+              ),
+          ],
+        ),
+      ),
+    );
+
+    if (action == null || !mounted) return;
+
+    if (action == 'remove') {
+      final confirm = await showDialog<bool>(
+        context: context,
+        builder: (context) => AlertDialog(
+          title: const Text('Üyeyi çıkar'),
+          content: Text('${member.name} gruptan çıkarılsın mı?'),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(context).pop(false),
+              child: const Text('Vazgeç'),
+            ),
+            TextButton(
+              onPressed: () => Navigator.of(context).pop(true),
+              child: const Text('Çıkar'),
+            ),
+          ],
+        ),
+      );
+      if (confirm != true) return;
+    }
+
+    setState(() => _memberActionInProgress = true);
+    try {
+      if (action == 'promote') {
+        await SupabaseService.setGroupMemberAsAdmin(
+          groupName: group.name,
+          member: member,
+          admin: true,
+        );
+      } else if (action == 'demote') {
+        await SupabaseService.setGroupMemberAsAdmin(
+          groupName: group.name,
+          member: member,
+          admin: false,
+        );
+      } else if (action == 'remove') {
+        await SupabaseService.removeMemberFromGroup(
+          groupName: group.name,
+          member: member,
+        );
+      }
+      await _refreshMembers();
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            action == 'promote'
+                ? '${member.name} yönetici yapıldı.'
+                : action == 'demote'
+                ? '${member.name} artık üye.'
+                : '${member.name} gruptan çıkarıldı.',
+          ),
+        ),
+      );
+    } catch (error) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(SnackBar(content: Text('İşlem başarısız: $error')));
+    } finally {
+      if (mounted) {
+        setState(() => _memberActionInProgress = false);
+      }
+    }
   }
 
   void _showMuteOptions() {
@@ -620,15 +768,34 @@ class _GroupInfoPageState extends State<GroupInfoPage> {
                             Container(
                               width: 42,
                               height: 42,
-                              decoration: const BoxDecoration(
+                              decoration: BoxDecoration(
                                 shape: BoxShape.circle,
-                                gradient: LinearGradient(
+                                gradient: const LinearGradient(
                                   colors: [
                                     Color(0xFF1A2942),
                                     Color(0xFF31A8AD),
                                   ],
                                 ),
+                                image:
+                                    (student.avatarPath != null &&
+                                        student.avatarPath!.isNotEmpty)
+                                    ? DecorationImage(
+                                        image: NetworkImage(
+                                          student.avatarPath!,
+                                        ),
+                                        fit: BoxFit.cover,
+                                      )
+                                    : null,
                               ),
+                              child:
+                                  (student.avatarPath == null ||
+                                      student.avatarPath!.isEmpty)
+                                  ? const Icon(
+                                      CupertinoIcons.person_fill,
+                                      color: Colors.white,
+                                      size: 18,
+                                    )
+                                  : null,
                             ),
                             const SizedBox(width: 12),
                             Expanded(
@@ -643,7 +810,7 @@ class _GroupInfoPageState extends State<GroupInfoPage> {
                                   ),
                                   const SizedBox(height: 4),
                                   Text(
-                                    student.number,
+                                    '${student.number} • ${student.role}',
                                     style: Theme.of(
                                       context,
                                     ).textTheme.bodyMedium,
@@ -651,8 +818,20 @@ class _GroupInfoPageState extends State<GroupInfoPage> {
                                 ],
                               ),
                             ),
+                            if (_canManageMembers &&
+                                !_isCurrentUser(student)) ...[
+                              IconButton(
+                                onPressed: _memberActionInProgress
+                                    ? null
+                                    : () => unawaited(
+                                        _showMemberActions(student),
+                                      ),
+                                icon: const Icon(CupertinoIcons.ellipsis),
+                              ),
+                              const SizedBox(width: 6),
+                            ],
                             TagBadge(
-                              label: student.role,
+                              label: _membershipRoleLabel(student),
                               variant: TagBadgeVariant.accent,
                             ),
                           ],

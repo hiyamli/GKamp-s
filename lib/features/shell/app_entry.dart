@@ -1,5 +1,9 @@
 import 'dart:async';
 import 'package:flutter/material.dart';
+import '../../core/notifications/app_notification_service.dart';
+import '../../core/notifications/notification_runtime_service.dart';
+import '../../core/notifications/notification_scheduler_service.dart';
+import '../../core/notifications/push_notification_service.dart';
 import '../../core/supabase/supabase_service.dart';
 import '../../theme/app_theme.dart';
 import '../auth/login_page.dart';
@@ -26,12 +30,19 @@ class _KampusAppState extends State<KampusApp> {
   }
 
   Future<void> _checkAuth() async {
-    final session = SupabaseService.client.auth.currentSession;
+    final activeClient = SupabaseService.maybeClient;
+    final session = activeClient?.auth.currentSession;
     if (session != null) {
       SupabaseService.resetAppSessionData();
       await SupabaseService.loadInitialUserDataToAppState();
+      await SupabaseService.ensureConversationRealtime();
+      await AppNotificationService.requestPermissions();
+      await PushNotificationService.requestPermissions();
+      await NotificationRuntimeService.start();
+      await NotificationSchedulerService.rebuildSchedules();
       unawaited(
         SupabaseService.warmDeferredUserDataInBackground().then((_) {
+          unawaited(NotificationSchedulerService.rebuildSchedules());
           if (!mounted) return;
           setState(() {});
         }),
@@ -45,20 +56,32 @@ class _KampusAppState extends State<KampusApp> {
   }
 
   void _listenAuth() {
-    _authSubscription = SupabaseService.client.auth.onAuthStateChange.listen((
+    final activeClient = SupabaseService.maybeClient;
+    if (activeClient == null) return;
+
+    _authSubscription = activeClient.auth.onAuthStateChange.listen((
       data,
     ) async {
       final session = data.session;
       if (session != null) {
         SupabaseService.resetAppSessionData();
         await SupabaseService.loadInitialUserDataToAppState();
+        await SupabaseService.ensureConversationRealtime();
+        await AppNotificationService.requestPermissions();
+        await PushNotificationService.requestPermissions();
+        await NotificationRuntimeService.start();
+        await NotificationSchedulerService.rebuildSchedules();
         unawaited(
           SupabaseService.warmDeferredUserDataInBackground().then((_) {
+            unawaited(NotificationSchedulerService.rebuildSchedules());
             if (!mounted) return;
             setState(() {});
           }),
         );
       } else {
+        await PushNotificationService.disableForCurrentUser();
+        await NotificationSchedulerService.clearScheduledReminders();
+        await NotificationRuntimeService.stop();
         SupabaseService.resetAppSessionData();
       }
       if (!mounted) return;
@@ -94,7 +117,8 @@ class _KampusAppState extends State<KampusApp> {
               themeMode: themeMode,
               onThemeChanged: (mode) => setState(() => themeMode = mode),
               onLogout: () async {
-                await SupabaseService.client.auth.signOut();
+                await PushNotificationService.disableForCurrentUser();
+                await SupabaseService.maybeClient?.auth.signOut();
               },
             )
           : const LoginPage(),

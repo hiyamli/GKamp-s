@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 import '../../core/data/repository_provider.dart';
 import '../../core/data/mock_data.dart';
@@ -30,24 +31,154 @@ class MainShell extends StatefulWidget {
   State<MainShell> createState() => _MainShellState();
 }
 
-class _MainShellState extends State<MainShell> {
+class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
   final PageController _pageController = PageController();
   final Set<int> _visitedTabs = <int>{0};
   final Map<int, Future<void>> _tabLoads = <int, Future<void>>{};
+  StreamSubscription<String>? _conversationEventsSubscription;
+  StreamSubscription<RealtimeTableEvent>? _tableEventsSubscription;
+  Timer? _conversationEventsDebounce;
   int index = 0;
   int dmBadge = 0;
   int assignmentBadge = 0;
   int announcementBadge = 0;
   int avatarIndex = 0;
+  int _seenActiveAssignments = 0;
+  int _seenNewAnnouncements = 0;
+  bool _badgeRefreshInFlight = false;
+  bool _badgeRefreshQueued = false;
+
+  static const String _kSeenAssignmentsPrefix = 'main_shell_seen_assignments';
+  static const String _kSeenAnnouncementsPrefix =
+      'main_shell_seen_announcements';
 
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    unawaited(_loadSeenBadgeState());
     _refreshAllBadges();
     unawaited(_ensureDataForTab(0));
+    unawaited(_bindConversationEvents());
+    unawaited(_bindTableRealtime());
     WidgetsBinding.instance.addPostFrameCallback((_) {
       unawaited(_prewarmSecondaryTabs());
     });
+  }
+
+  Future<void> _loadSeenBadgeState() async {
+    final prefs = await SharedPreferences.getInstance();
+    final userId = SupabaseService.currentUserId ?? 'anon';
+    final seenAssignments =
+        prefs.getInt('$_kSeenAssignmentsPrefix:$userId') ?? 0;
+    final seenAnnouncements =
+        prefs.getInt('$_kSeenAnnouncementsPrefix:$userId') ?? 0;
+    if (!mounted) return;
+    setState(() {
+      _seenActiveAssignments = seenAssignments;
+      _seenNewAnnouncements = seenAnnouncements;
+      _refreshAllBadges();
+    });
+  }
+
+  Future<void> _persistSeenBadgeState() async {
+    final prefs = await SharedPreferences.getInstance();
+    final userId = SupabaseService.currentUserId ?? 'anon';
+    await prefs.setInt(
+      '$_kSeenAssignmentsPrefix:$userId',
+      _seenActiveAssignments,
+    );
+    await prefs.setInt(
+      '$_kSeenAnnouncementsPrefix:$userId',
+      _seenNewAnnouncements,
+    );
+  }
+
+  Future<void> _bindConversationEvents() async {
+    await SupabaseService.ensureConversationRealtime();
+    _conversationEventsSubscription?.cancel();
+    _conversationEventsSubscription = SupabaseService.conversationEvents.listen(
+      (_) {
+        _conversationEventsDebounce?.cancel();
+        _conversationEventsDebounce = Timer(
+          const Duration(milliseconds: 320),
+          () async {
+            await SupabaseService.loadAllConversationPreviews(force: true);
+            if (!mounted) return;
+            setState(() {
+              _refreshDmBadge();
+            });
+          },
+        );
+      },
+    );
+  }
+
+  Future<void> _bindTableRealtime() async {
+    await SupabaseService.ensureConversationRealtime();
+    _tableEventsSubscription?.cancel();
+    _tableEventsSubscription = SupabaseService.realtimeTableEvents.listen((
+      event,
+    ) {
+      final table = event.table;
+      if (table == SupabaseService.announcementsTableName ||
+          table == SupabaseService.assignmentsTableName) {
+        unawaited(_refreshBadgeDataRealtime());
+      }
+      if (table == SupabaseService.unreadCountsTableName ||
+          table == SupabaseService.messagesTableName) {
+        unawaited(_refreshDmBadgeRealtime());
+      }
+    });
+  }
+
+  Future<void> _refreshBadgeDataRealtime() async {
+    if (_badgeRefreshInFlight) {
+      _badgeRefreshQueued = true;
+      return;
+    }
+    _badgeRefreshInFlight = true;
+    try {
+      await Future.wait([
+        SupabaseService.ensureAssignmentsDataLoaded(force: true),
+        SupabaseService.ensureAnnouncementsDataLoaded(force: true),
+      ]);
+    } finally {
+      _badgeRefreshInFlight = false;
+    }
+    if (_badgeRefreshQueued) {
+      _badgeRefreshQueued = false;
+      await _refreshBadgeDataRealtime();
+      return;
+    }
+    if (!mounted) return;
+    setState(() {
+      _refreshAllBadges();
+    });
+  }
+
+  Future<void> _refreshDmBadgeRealtime() async {
+    await SupabaseService.loadAllConversationPreviews(force: true);
+    if (!mounted) return;
+    setState(() {
+      _refreshDmBadge();
+    });
+  }
+
+  Future<void> _resyncChatRealtimeState() async {
+    await SupabaseService.ensureConversationRealtime();
+    await SupabaseService.loadAllConversationPreviews(force: true);
+    if (!mounted) return;
+    setState(() {
+      _refreshDmBadge();
+    });
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      unawaited(_resyncChatRealtimeState());
+    }
   }
 
   Future<void> _ensureDataForTab(int tabIndex, {bool force = false}) async {
@@ -92,20 +223,41 @@ class _MainShellState extends State<MainShell> {
     );
   }
 
-  void _refreshAllBadges() {
-    _refreshDmBadge();
-    assignmentBadge = appRepository.assignments
+  int _activeAssignmentCount() {
+    return appRepository.assignments
         .where((item) => !item.isCompleted && !item.isOverdue)
-        .length;
-    announcementBadge = appRepository.announcements
-        .where((item) => item.isNew)
         .length;
   }
 
+  int _newAnnouncementCount() {
+    return appRepository.announcements.where((item) => item.isNew).length;
+  }
+
+  void _refreshAllBadges() {
+    _refreshDmBadge();
+    final activeAssignments = _activeAssignmentCount();
+    final newAnnouncements = _newAnnouncementCount();
+    assignmentBadge = (activeAssignments - _seenActiveAssignments).clamp(
+      0,
+      999,
+    );
+    announcementBadge = (newAnnouncements - _seenNewAnnouncements).clamp(
+      0,
+      999,
+    );
+  }
+
   void _applyBadgeRules(int value) {
-    if (value == 1) dmBadge = 0;
-    if (value == 3) assignmentBadge = 0;
-    if (value == 4) announcementBadge = 0;
+    if (value == 3) {
+      _seenActiveAssignments = _activeAssignmentCount();
+      assignmentBadge = 0;
+      unawaited(_persistSeenBadgeState());
+    }
+    if (value == 4) {
+      _seenNewAnnouncements = _newAnnouncementCount();
+      announcementBadge = 0;
+      unawaited(_persistSeenBadgeState());
+    }
   }
 
   void _onSelected(int value) {
@@ -174,6 +326,10 @@ class _MainShellState extends State<MainShell> {
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _conversationEventsDebounce?.cancel();
+    _conversationEventsSubscription?.cancel();
+    _tableEventsSubscription?.cancel();
     _pageController.dispose();
     super.dispose();
   }

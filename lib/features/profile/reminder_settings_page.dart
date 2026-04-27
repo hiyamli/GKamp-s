@@ -1,6 +1,11 @@
+import 'dart:async';
+
 import 'package:flutter/cupertino.dart';
 import 'package:flutter/material.dart';
 
+import '../../core/notifications/app_notification_service.dart';
+import '../../core/notifications/notification_preferences_service.dart';
+import '../../core/notifications/notification_scheduler_service.dart';
 import '../../widgets/campus_scaffold.dart';
 import '../../widgets/glass_card.dart';
 import '../../widgets/hero_card.dart';
@@ -13,13 +18,70 @@ class ReminderSettingsPage extends StatefulWidget {
 }
 
 class _ReminderSettingsPageState extends State<ReminderSettingsPage> {
-  bool lessons = true;
-  bool assignments = true;
-  bool exams = true;
-  String leadTime = '30 dk once';
+  NotificationPreferences? _prefs;
+
+  @override
+  void initState() {
+    super.initState();
+    _load();
+  }
+
+  Future<void> _load() async {
+    final prefs = await NotificationPreferencesService.load();
+    if (!mounted) return;
+    setState(() => _prefs = prefs);
+  }
+
+  Future<void> _setClassStart(bool value) async {
+    final prefs = _prefs;
+    if (prefs == null) return;
+    setState(() => _prefs = prefs.copyWith(classStart: value));
+    await NotificationPreferencesService.setClassStart(value);
+    if (value) await AppNotificationService.requestPermissions();
+    await NotificationSchedulerService.rebuildSchedules();
+  }
+
+  Future<void> _setAssignmentDeadline(bool value) async {
+    final prefs = _prefs;
+    if (prefs == null) return;
+    setState(() => _prefs = prefs.copyWith(assignmentDeadline: value));
+    await NotificationPreferencesService.setAssignmentDeadline(value);
+    if (value) await AppNotificationService.requestPermissions();
+    await NotificationSchedulerService.rebuildSchedules();
+  }
+
+  Future<void> _setExamDays(bool value) async {
+    final prefs = _prefs;
+    if (prefs == null) return;
+    setState(() => _prefs = prefs.copyWith(examDays: value));
+    await NotificationPreferencesService.setExamDays(value);
+    if (value) await AppNotificationService.requestPermissions();
+    await NotificationSchedulerService.rebuildSchedules();
+  }
+
+  Future<void> _setLeadMinutes(int value) async {
+    final prefs = _prefs;
+    if (prefs == null) return;
+    setState(() => _prefs = prefs.copyWith(reminderLeadMinutes: value));
+    await NotificationPreferencesService.setReminderLeadMinutes(value);
+    await NotificationSchedulerService.rebuildSchedules();
+  }
 
   @override
   Widget build(BuildContext context) {
+    final prefs = _prefs;
+    if (prefs == null) {
+      return const CampusScaffold(
+        body: Center(child: CircularProgressIndicator()),
+      );
+    }
+    final leadLabel = switch (prefs.reminderLeadMinutes) {
+      10 => '10 dk once',
+      30 => '30 dk once',
+      60 => '1 saat once',
+      _ => '30 dk once',
+    };
+
     return CampusScaffold(
       body: CustomScrollView(
         slivers: [
@@ -37,22 +99,22 @@ class _ReminderSettingsPageState extends State<ReminderSettingsPage> {
                 _toggleCard(
                   context,
                   'Ders baslangici',
-                  lessons,
-                  (value) => setState(() => lessons = value),
+                  prefs.classStart,
+                  _setClassStart,
                 ),
                 const SizedBox(height: 10),
                 _toggleCard(
                   context,
                   'Ödev teslimi',
-                  assignments,
-                  (value) => setState(() => assignments = value),
+                  prefs.assignmentDeadline,
+                  _setAssignmentDeadline,
                 ),
                 const SizedBox(height: 10),
                 _toggleCard(
                   context,
                   'Sinav gunleri',
-                  exams,
-                  (value) => setState(() => exams = value),
+                  prefs.examDays,
+                  _setExamDays,
                 ),
                 const SizedBox(height: 10),
                 GlassCard(
@@ -67,7 +129,7 @@ class _ReminderSettingsPageState extends State<ReminderSettingsPage> {
                         ),
                       ),
                       DropdownButton<String>(
-                        value: leadTime,
+                        value: leadLabel,
                         underline: const SizedBox.shrink(),
                         items: const ['10 dk once', '30 dk once', '1 saat once']
                             .map(
@@ -77,7 +139,16 @@ class _ReminderSettingsPageState extends State<ReminderSettingsPage> {
                               ),
                             )
                             .toList(),
-                        onChanged: (value) => setState(() => leadTime = value!),
+                        onChanged: (value) async {
+                          if (value == null) return;
+                          final minutes = switch (value) {
+                            '10 dk once' => 10,
+                            '30 dk once' => 30,
+                            '1 saat once' => 60,
+                            _ => 30,
+                          };
+                          await _setLeadMinutes(minutes);
+                        },
                       ),
                     ],
                   ),
@@ -94,7 +165,7 @@ class _ReminderSettingsPageState extends State<ReminderSettingsPage> {
     BuildContext context,
     String title,
     bool value,
-    ValueChanged<bool> onChanged,
+    Future<void> Function(bool) onChanged,
   ) {
     return GlassCard(
       child: Row(
@@ -104,7 +175,7 @@ class _ReminderSettingsPageState extends State<ReminderSettingsPage> {
           Expanded(
             child: Text(title, style: Theme.of(context).textTheme.titleMedium),
           ),
-          Switch(value: value, onChanged: onChanged),
+          Switch(value: value, onChanged: (next) => unawaited(onChanged(next))),
         ],
       ),
     );

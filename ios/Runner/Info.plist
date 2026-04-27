@@ -66,5 +66,17 @@
 		<string>UIInterfaceOrientationLandscapeLeft</string>
 		<string>UIInterfaceOrientationLandscapeRight</string>
 	</array>
+	<key>UIBackgroundModes</key>
+	<array>
+		<string>remote-notification</string>
+	</array>
+	<key>NSPhotoLibraryAddUsageDescription</key>
+	<string>Fotoğraf ve videoları galerine kaydetmek için izin gerekiyor.</string>
+	<key>NSPhotoLibraryUsageDescription</key>
+	<string>Medya seçebilmek ve galerine kayıt yapabilmek için erişim gerekiyor.</string>
+	<key>NSCameraUsageDescription</key>
+	<string>Sohbette fotoğraf ve video çekebilmek için kamera erişimi gerekiyor.</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>Sohbette video kaydı sırasında ses kaydı yapabilmek için mikrofon erişimi gerekiyor.</string>
 </dict>
 </plist>

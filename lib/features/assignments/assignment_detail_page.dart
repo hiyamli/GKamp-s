@@ -1,3 +1,6 @@
+import 'dart:async';
+
+import 'package:file_picker/file_picker.dart';
 import 'package:flutter/cupertino.dart';
 import 'package:flutter/material.dart';
 
@@ -22,6 +25,7 @@ class AssignmentDetailPage extends StatefulWidget {
 
 class _AssignmentDetailPageState extends State<AssignmentDetailPage> {
   final TextEditingController noteController = TextEditingController();
+  static const bool _obsIntegrated = false;
   late AssignmentItem currentItem;
   bool submitted = false;
   bool editingCompleted = false;
@@ -39,7 +43,7 @@ class _AssignmentDetailPageState extends State<AssignmentDetailPage> {
     super.dispose();
   }
 
-  void _uploadDocument() {
+  Future<void> _uploadDocument() async {
     if (currentItem.isOverdue && !currentItem.isCompleted) {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(content: Text('Tarihi gecmis ödev düzenlenemez.')),
@@ -47,18 +51,33 @@ class _AssignmentDetailPageState extends State<AssignmentDetailPage> {
       return;
     }
 
+    final picked = await FilePicker.platform.pickFiles(
+      allowMultiple: false,
+      withData: false,
+    );
+    final files = picked?.files;
+    final file = (files == null || files.isEmpty) ? null : files.first;
+    if (file == null) return;
+    if (!mounted) return;
+
     setState(() {
-      currentItem = currentItem.copyWith(
-        documentInfo:
-            '${currentItem.title.replaceAll(' ', '_').toLowerCase()}.pdf',
-      );
+      currentItem = currentItem.copyWith(documentInfo: file.name);
     });
     ScaffoldMessenger.of(
       context,
-    ).showSnackBar(const SnackBar(content: Text('Dokuman eklendi.')));
+    ).showSnackBar(const SnackBar(content: Text('Doküman eklendi.')));
   }
 
   void _submitAssignment() {
+    if (!_obsIntegrated) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('OBS entegrasyonu aktif değil. Ödev gönderilemez.'),
+        ),
+      );
+      return;
+    }
+
     if (currentItem.isOverdue && !currentItem.isCompleted) {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(content: Text('Tarihi gecmis ödev gönderilemez.')),
@@ -185,7 +204,9 @@ class _AssignmentDetailPageState extends State<AssignmentDetailPage> {
                         children: [
                           Expanded(
                             child: OutlinedButton.icon(
-                              onPressed: fieldsEnabled ? _uploadDocument : null,
+                              onPressed: fieldsEnabled
+                                  ? () => unawaited(_uploadDocument())
+                                  : null,
                               icon: const Icon(CupertinoIcons.paperclip),
                               label: const Text('Dokuman Yukle'),
                             ),
@@ -235,11 +256,16 @@ class _AssignmentDetailPageState extends State<AssignmentDetailPage> {
                           color: AppColors.coral,
                         )
                       else
-                        const InfoStrip(
-                          icon: CupertinoIcons.check_mark_circled_solid,
-                          text:
-                              'Belgeler tamam oldugunda doğrudan bu panelden teslim edebilirsin.',
-                          color: AppColors.teal,
+                        InfoStrip(
+                          icon: _obsIntegrated
+                              ? CupertinoIcons.check_mark_circled_solid
+                              : CupertinoIcons.exclamationmark_triangle_fill,
+                          text: _obsIntegrated
+                              ? 'Belgeler tamam oldugunda doğrudan bu panelden teslim edebilirsin.'
+                              : 'OBS entegrasyonu henüz aktif değil. Doküman ekleyebilirsin ama ödev gönderimi kapalı.',
+                          color: _obsIntegrated
+                              ? AppColors.teal
+                              : AppColors.coral,
                         ),
                     ],
                   ),

@@ -21,14 +21,15 @@ class AppColors {
   static const Color line = Color(0x1A1A2942);
 
   static Color glass(bool isDark) =>
-      isDark ? const Color(0x1AFFFFFF) : const Color(0xCCFFFFFF);
+      isDark ? const Color(0xB01A2538) : const Color(0xCCFFFFFF);
 
   static Color strongGlass(bool isDark) =>
-      isDark ? const Color(0x26354352) : const Color(0xE6FFFFFF);
+      isDark ? const Color(0xCC212E43) : const Color(0xE6FFFFFF);
 
-  static Color textPrimary(bool isDark) => isDark ? offWhite : ink;
+  static Color textPrimary(bool isDark) =>
+      isDark ? const Color(0xFFE5EDF6) : ink;
   static Color textSecondary(bool isDark) =>
-      isDark ? const Color(0xB3F7F7F3) : slate;
+      isDark ? const Color(0xFFB1C0D4) : slate;
   static Color shadow(bool isDark) =>
       isDark ? const Color(0x30000000) : const Color(0x141A2942);
 }
