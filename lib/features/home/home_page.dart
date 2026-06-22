@@ -2,6 +2,7 @@ import 'package:flutter/cupertino.dart';
 import 'package:flutter/material.dart';
 
 import '../../core/data/repository_provider.dart';
+import '../../core/services/cafeteria_scraper_service.dart';
 import '../../theme/colors.dart';
 import '../../widgets/announcement_card.dart';
 import '../../widgets/glass_card.dart';
@@ -11,6 +12,7 @@ import '../../widgets/section_header.dart';
 import '../../widgets/tag_badge.dart';
 import '../assignments/assignment_detail_page.dart';
 import '../announcements/announcement_detail_page.dart';
+import '../cafeteria/cafeteria_menu_page.dart';
 import '../schedule/schedule_detail_page.dart';
 
 class HomePage extends StatefulWidget {
@@ -21,6 +23,45 @@ class HomePage extends StatefulWidget {
 }
 
 class _HomePageState extends State<HomePage> {
+  String? _todayMenu;
+  bool _isLoadingMenu = true;
+
+  @override
+  void initState() {
+    super.initState();
+    _syncAndLoadMenu();
+  }
+
+  Future<void> _syncAndLoadMenu() async {
+    try {
+      // Arka planda menüleri güncelle (hata olsa bile devam et)
+      CafeteriaScraperService.syncMenus().then((_) {
+        print('Menüler güncellendi');
+      }).catchError((e) {
+        print('Menü senkronizasyonu hatası: $e');
+      });
+
+      // Bugünkü menüyü yükle
+      print('HomePage: Bugünkü menü yükleniyor...');
+      final menu = await CafeteriaScraperService.getTodayMenu();
+      print('HomePage: Gelen menü: $menu');
+      if (mounted) {
+        setState(() {
+          _todayMenu = menu;
+          _isLoadingMenu = false;
+        });
+        print('HomePage: State güncellendi, menü: $_todayMenu');
+      }
+    } catch (e) {
+      print('Menü yükleme hatası: $e');
+      if (mounted) {
+        setState(() {
+          _isLoadingMenu = false;
+        });
+      }
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     return CustomScrollView(
@@ -68,48 +109,73 @@ class _HomePageState extends State<HomePage> {
                 subtitle: 'Bugunun sicak servis araligi ve menu listesi',
               ),
               const SizedBox(height: 16),
-              GlassCard(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Row(
-                      children: [
-                        Container(
-                          width: 48,
-                          height: 48,
-                          decoration: BoxDecoration(
-                            color: AppColors.sunrise.withValues(alpha: 0.16),
-                            borderRadius: BorderRadius.circular(18),
-                          ),
-                          child: const Icon(
-                            CupertinoIcons.square_favorites_fill,
-                            color: AppColors.ink,
-                          ),
-                        ),
-                        const SizedBox(width: 12),
-                        Expanded(
-                          child: Text(
-                            'Merkez Yemekhane',
-                            style: Theme.of(context).textTheme.titleMedium,
-                          ),
-                        ),
-                        const TagBadge(
-                          label: '11:30 - 14:00',
-                          variant: TagBadgeVariant.unread,
-                        ),
-                      ],
+              GestureDetector(
+                onTap: () {
+                  print('Merkez Yemekhane kartına tıklandı!');
+                  Navigator.of(context).push(
+                    MaterialPageRoute(
+                      builder: (_) => const CafeteriaMenuPage(),
                     ),
+                  );
+                },
+                behavior: HitTestBehavior.opaque,
+                child: GlassCard(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Row(
+                        children: [
+                          Container(
+                            width: 48,
+                            height: 48,
+                            decoration: BoxDecoration(
+                              color: AppColors.sunrise.withValues(alpha: 0.16),
+                              borderRadius: BorderRadius.circular(18),
+                            ),
+                            child: const Icon(
+                              CupertinoIcons.square_favorites_fill,
+                              color: AppColors.ink,
+                            ),
+                          ),
+                          const SizedBox(width: 12),
+                          Expanded(
+                            child: Text(
+                              'Merkez Yemekhane',
+                              style: Theme.of(context).textTheme.titleMedium,
+                            ),
+                          ),
+                        ],
+                      ),
                     const SizedBox(height: 16),
-                    ...appRepository.menuItems.map(
-                      (menu) => Padding(
-                        padding: const EdgeInsets.only(bottom: 8),
+                    if (_isLoadingMenu)
+                      const Center(
+                        child: Padding(
+                          padding: EdgeInsets.all(16.0),
+                          child: CupertinoActivityIndicator(),
+                        ),
+                      )
+                    else if (_todayMenu != null)
+                      ..._todayMenu!.split(',').map((meal) => meal.trim()).where((m) => m.isNotEmpty).map(
+                            (menu) => Padding(
+                              padding: const EdgeInsets.only(bottom: 8),
+                              child: Text(
+                                '• $menu',
+                                style: Theme.of(context).textTheme.bodyLarge,
+                              ),
+                            ),
+                          )
+                    else
+                      Padding(
+                        padding: const EdgeInsets.all(8.0),
                         child: Text(
-                          '• $menu',
-                          style: Theme.of(context).textTheme.bodyLarge,
+                          'Bugün için menü bilgisi bulunamadı',
+                          style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+                                color: AppColors.muted,
+                              ),
                         ),
                       ),
-                    ),
-                  ],
+                    ],
+                  ),
                 ),
               ),
               const SizedBox(height: 24),

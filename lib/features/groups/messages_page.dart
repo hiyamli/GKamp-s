@@ -478,12 +478,15 @@ class _MessagesPageState extends State<MessagesPage> {
   }
 
   Future<void> _openDirectMessage() async {
+    print('📩 Mesaj Gönder butonuna tıklandı');
     await SupabaseService.ensureStudentsDataLoaded();
     if (!mounted) return;
+    print('📩 DirectMessagePage açılıyor...');
     final created = await Navigator.of(context).push<GroupItem>(
       MaterialPageRoute(builder: (_) => const DirectMessagePage()),
     );
     if (created != null && mounted) {
+      print('📩 Direkt mesaj oluşturuldu: ${created.name}');
       await SupabaseService.loadAllConversationPreviews(force: true);
       setState(() {});
       widget.onDataChanged?.call();
@@ -491,10 +494,12 @@ class _MessagesPageState extends State<MessagesPage> {
   }
 
   Future<void> _openCreateGroup() async {
+    print('👥 Grup Oluştur butonuna tıklandı');
     final created = await Navigator.of(context).push<GroupItem>(
       MaterialPageRoute(builder: (_) => const CreateGroupPage()),
     );
     if (created != null && mounted) {
+      print('👥 Grup oluşturuldu: ${created.name}');
       await SupabaseService.loadAllConversationPreviews(force: true);
       setState(() {});
       widget.onDataChanged?.call();
@@ -627,7 +632,11 @@ class _MessagesPageState extends State<MessagesPage> {
                 const SizedBox(height: 10),
               ],
               FloatingActionButton(
-                onPressed: () => setState(() => expanded = !expanded),
+                onPressed: () {
+                  print('➕ FAB butonuna tıklandı, expanded: $expanded');
+                  setState(() => expanded = !expanded);
+                  print('➕ Yeni expanded değeri: $expanded');
+                },
                 child: Icon(
                   expanded ? CupertinoIcons.xmark : CupertinoIcons.add,
                 ),

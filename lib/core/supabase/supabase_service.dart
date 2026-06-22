@@ -679,6 +679,7 @@ class SupabaseService {
         )
         .toList();
     MockData.groupMembers[groupName] = members;
+    print('✅ ${members.length} üye yüklendi: $groupName');
   }
 
   static Future<void> setConversationMuted({
@@ -2165,6 +2166,10 @@ class SupabaseService {
   }) async {
     await _ensureTableNamesResolved();
     if (!isAuthenticated) return;
+
+    // Öğrenci verilerini yükle (student ID mapping için gerekli)
+    await ensureStudentsDataLoaded();
+
     final userId = currentUserId!;
     final payload = <String, dynamic>{
       'name': name,
@@ -2186,26 +2191,45 @@ class SupabaseService {
     }
 
     final groupId = created['id'] as String;
+
+    // Önce her üye için profile ID'yi resolve et
+    final resolvedMembers = <Map<String, dynamic>>[];
+    for (final member in members) {
+      print('🔍 Resolving member: ${member.name} (${member.number})');
+      final memberId = await _resolveProfileIdForStudent(member);
+      if (memberId != null && memberId.isNotEmpty) {
+        print('✅ Resolved to profile ID: $memberId');
+        resolvedMembers.add({
+          'group_id': groupId,
+          'profile_id': memberId,
+          'role': 'member',
+        });
+      } else {
+        print('❌ Could not resolve member: ${member.name}');
+      }
+    }
+
     final allMembers = <Map<String, dynamic>>[
       {'group_id': groupId, 'profile_id': userId, 'role': 'owner'},
-      ...members.map((member) {
-        final memberId = _studentIdByNumber[member.number];
-        return {'group_id': groupId, 'profile_id': memberId, 'role': 'member'};
-      }),
-    ].where((item) => item['profile_id'] != null).toList();
+      ...resolvedMembers,
+    ];
 
+    // Owner'ı ekle
     await client.from(_tblGroupMembers).upsert([
       {'group_id': groupId, 'profile_id': userId, 'role': 'owner'},
     ], onConflict: 'group_id,profile_id');
+
+    // Diğer üyeleri ekle
     for (final member in allMembers.skip(1)) {
       try {
         await client.from(_tblGroupMembers).upsert([
           member,
         ], onConflict: 'group_id,profile_id');
-      } catch (_) {
-        // Some RLS policies allow only own membership insert.
+      } catch (e) {
+        print('Üye eklenemedi: ${member['profile_id']}, hata: $e');
       }
     }
+
     await client.from(_tblMessages).insert({
       'group_id': groupId,
       'sender_profile_id': userId,
@@ -2216,6 +2240,10 @@ class SupabaseService {
       'is_me': false,
       'is_system': true,
     });
+
+    // Üyeleri yükle
+    await loadMembersForGroup(name);
+    print('✅ Grup oluşturuldu: $name, ${resolvedMembers.length + 1} üye');
 
     await refreshMessagesData();
     _conversationEventsController.add(name);

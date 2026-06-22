@@ -29,6 +29,7 @@ class _GroupInfoPageState extends State<GroupInfoPage> {
   final ImagePicker _imagePicker = ImagePicker();
   String? _currentUserMembershipRole;
   bool _memberActionInProgress = false;
+  List<StudentOption> members = [];
 
   void _addSystemMessage(String text) {
     final existing =
@@ -75,6 +76,9 @@ class _GroupInfoPageState extends State<GroupInfoPage> {
         orElse: () => group,
       );
       _currentUserMembershipRole = myRole;
+      // ÖNEMLİ: Üyeleri state'e yükle
+      members = appRepository.groupMembers[group.name] ?? [];
+      print('👥 Grup üyeleri yüklendi: ${members.length} üye');
     });
   }
 
@@ -99,19 +103,12 @@ class _GroupInfoPageState extends State<GroupInfoPage> {
   }
 
   void _syncGroupCount() {
-    final members = appRepository.groupMembers[group.name] ?? [];
     group = group.copyWith(memberCount: '${members.length} uye');
   }
 
   List<StudentOption> _availableStudentsForAdd() {
-    final existingNumbers =
-        (appRepository.groupMembers[group.name] ?? <StudentOption>[])
-            .map((member) => member.number)
-            .toSet();
-    final existingNames =
-        (appRepository.groupMembers[group.name] ?? <StudentOption>[])
-            .map((member) => member.name)
-            .toSet();
+    final existingNumbers = members.map((member) => member.number).toSet();
+    final existingNames = members.map((member) => member.name).toSet();
 
     return appRepository.students
         .where(
@@ -632,12 +629,7 @@ class _GroupInfoPageState extends State<GroupInfoPage> {
 
   @override
   Widget build(BuildContext context) {
-    List<StudentOption> members;
-    try {
-      members = appRepository.groupMembers[group.name] ?? <StudentOption>[];
-    } catch (_) {
-      members = <StudentOption>[];
-    }
+    // State'teki members'ı kullanıyoruz, local değişken gerek yok
 
     return CampusScaffold(
       body: CustomScrollView(

@@ -5,6 +5,7 @@ import '../../core/media/media_settings_service.dart';
 import '../../widgets/campus_scaffold.dart';
 import '../../widgets/glass_card.dart';
 import '../../widgets/hero_card.dart';
+import '../cafeteria/cafeteria_sync_page.dart';
 
 class GeneralSettingsPage extends StatefulWidget {
   const GeneralSettingsPage({super.key});
@@ -90,6 +91,19 @@ class _GeneralSettingsPageState extends State<GeneralSettingsPage> {
                   const ['Pazartesi', 'Pazar'],
                   (value) => setState(() => weekStarts = value!),
                 ),
+                const SizedBox(height: 10),
+                _actionButton(
+                  context,
+                  'Yemekhane Menülerini Güncelle',
+                  CupertinoIcons.square_favorites_fill,
+                  () {
+                    Navigator.of(context).push(
+                      MaterialPageRoute(
+                        builder: (_) => const CafeteriaSyncPage(),
+                      ),
+                    );
+                  },
+                ),
               ]),
             ),
           ),
@@ -142,6 +156,29 @@ class _GeneralSettingsPageState extends State<GeneralSettingsPage> {
             onChanged: onChanged,
           ),
         ],
+      ),
+    );
+  }
+
+  Widget _actionButton(
+    BuildContext context,
+    String title,
+    IconData icon,
+    VoidCallback onTap,
+  ) {
+    return GestureDetector(
+      onTap: onTap,
+      child: GlassCard(
+        child: Row(
+          children: [
+            Icon(icon),
+            const SizedBox(width: 12),
+            Expanded(
+              child: Text(title, style: Theme.of(context).textTheme.titleMedium),
+            ),
+            const Icon(CupertinoIcons.chevron_right, size: 20),
+          ],
+        ),
       ),
     );
   }

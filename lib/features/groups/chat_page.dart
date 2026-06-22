@@ -172,23 +172,10 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
       _scheduleActiveConversationRealtimeReconnect();
       return;
     }
-    _activeMessageRowsSubscription = SupabaseService.client
-        .from(SupabaseService.messagesTableName)
-        .stream(primaryKey: <String>['id'])
-        .eq('group_id', groupId)
-        .order('created_at')
-        .listen((rows) {
-          if (!mounted) return;
-          _applyRealtimeRows(rows);
-        });
-    _activeUnreadRowsSubscription = SupabaseService.client
-        .from(SupabaseService.unreadCountsTableName)
-        .stream(primaryKey: <String>['profile_id', 'group_id'])
-        .eq('group_id', groupId)
-        .listen((rows) {
-          if (!mounted || !widget.group.isDirect) return;
-          _applyRealtimeUnreadRows(rows);
-        });
+
+    // Stream-based subscription KALDIRILDI - PostgresChanges kullanıyoruz
+    print('🔌 Realtime subscription başlatılıyor: $groupId');
+
     unawaited(_ensureActiveConversationRealtimeChannel(groupId));
   }
 
@@ -221,21 +208,38 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
             event: PostgresChangeEvent.all,
             schema: 'public',
             table: SupabaseService.messagesTableName,
-            callback: (payload) => _onActiveConversationTableEvent(
-              table: SupabaseService.messagesTableName,
-              payload: payload,
+            filter: PostgresChangeFilter(
+              type: PostgresChangeFilterType.eq,
+              column: 'group_id',
+              value: groupId,
             ),
+            callback: (payload) {
+              print('📨 Realtime mesaj event: ${payload.eventType}');
+              _onActiveConversationTableEvent(
+                table: SupabaseService.messagesTableName,
+                payload: payload,
+              );
+            },
           )
           .onPostgresChanges(
             event: PostgresChangeEvent.all,
             schema: 'public',
             table: SupabaseService.unreadCountsTableName,
-            callback: (payload) => _onActiveConversationTableEvent(
-              table: SupabaseService.unreadCountsTableName,
-              payload: payload,
+            filter: PostgresChangeFilter(
+              type: PostgresChangeFilterType.eq,
+              column: 'group_id',
+              value: groupId,
             ),
+            callback: (payload) {
+              print('📊 Realtime unread event: ${payload.eventType}');
+              _onActiveConversationTableEvent(
+                table: SupabaseService.unreadCountsTableName,
+                payload: payload,
+              );
+            },
           )
           .subscribe((status, [error]) {
+            print('🔌 Realtime status: $status');
             _onActiveConversationRealtimeStatus(status: status, error: error);
           });
       _activeConversationRealtimeChannel = channel;
@@ -277,13 +281,14 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
     }
 
     if (table == SupabaseService.messagesTableName) {
-      if (payload.eventType == PostgresChangeEvent.insert) {
-        final senderId = (record['sender_profile_id'] as String?) ?? '';
-        final myId = SupabaseService.currentUserId ?? '';
-        if (senderId.isNotEmpty && senderId == myId) {
-          return;
-        }
-      }
+      // HER INSERT EVENT'İ İÇİN REFRESH YAP
+      // Kendi mesajın da, karşı tarafın mesajı da gelsin
+      print('📨 Yeni mesaj realtime event: ${payload.eventType}');
+      _queueActiveConversationRefresh();
+    }
+
+    if (table == SupabaseService.unreadCountsTableName) {
+      print('📊 Unread count realtime event');
       _queueActiveConversationRefresh();
     }
   }
@@ -367,6 +372,9 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
     }
     final readByPeer = peerUnread == null ? null : peerUnread <= 0;
     if (_lastOutgoingReadByPeer == readByPeer) return;
+
+    print('👀 Görüldü durumu değişti: $_lastOutgoingReadByPeer -> $readByPeer');
+
     setState(() {
       _lastOutgoingReadByPeer = readByPeer;
     });
@@ -656,6 +664,17 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
       if (!seenFallbackKeys.add(fallbackKey)) continue;
       output.add(message);
     }
+
+    // Mesajları tarihe göre sırala (eskiden yeniye)
+    output.sort((a, b) {
+      final aMs = a.createdAt?.millisecondsSinceEpoch ?? 0;
+      final bMs = b.createdAt?.millisecondsSinceEpoch ?? 0;
+      if (aMs != bMs) return aMs.compareTo(bMs);
+      // Tarih aynıysa ID'ye göre sırala
+      final aId = (a.id ?? a.localTempId ?? '').trim();
+      final bId = (b.id ?? b.localTempId ?? '').trim();
+      return aId.compareTo(bId);
+    });
 
     return output;
   }
@@ -1094,6 +1113,9 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
       sendStatus: ChatSendStatus.sending,
     );
 
+    // Scroll pozisyonunu kaydet
+    final wasNearBottom = _isNearBottom();
+
     setState(() {
       messages = [...messages, optimistic];
       messageController.clear();
@@ -1104,7 +1126,11 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
         _lastOutgoingReadByPeer = false;
       }
     });
-    _scheduleScrollToBottom();
+
+    // Mesaj gönderdikten sonra scroll yap
+    if (wasNearBottom) {
+      _scheduleScrollToBottom();
+    }
 
     try {
       await SupabaseService.sendMessage(
@@ -1114,9 +1140,24 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
         attachment: optimistic.attachment,
       );
 
+      // Mesaj gönderildi - Realtime otomatik getirecek
+      // Gereksiz refresh yapma, sadece optimistic güncelle
       if (!mounted) return;
-      setState(_reloadMessagesFromRepository);
-      _scheduleScrollToBottom();
+
+      final sentIndex = messages.lastIndexWhere(
+        (item) => item.localTempId == localTempId,
+      );
+      if (sentIndex != -1) {
+        setState(() {
+          messages[sentIndex] = messages[sentIndex].copyWith(
+            sendStatus: ChatSendStatus.sent,
+          );
+        });
+      }
+
+      // Realtime event gelince zaten refresh olacak
+      // Scroll pozisyonu korunacak
+      print('✅ Mesaj gönderildi, realtime bekleniyor...');
     } catch (error) {
       if (!mounted) return;
       final failedIndex = messages.lastIndexWhere(
