@@ -10,7 +10,6 @@ class CustomBottomNav extends StatelessWidget {
     required this.index,
     required this.onSelected,
     required this.dmBadge,
-    required this.assignmentBadge,
     required this.announcementBadge,
     required this.pageController,
   });
@@ -18,7 +17,6 @@ class CustomBottomNav extends StatelessWidget {
   final int index;
   final ValueChanged<int> onSelected;
   final int dmBadge;
-  final int assignmentBadge;
   final int announcementBadge;
   final PageController pageController;
 
@@ -48,11 +46,6 @@ class CustomBottomNav extends StatelessWidget {
         label: 'Program',
         icon: Icons.view_week_rounded,
         badge: 0,
-      ),
-      _NavItemData(
-        label: 'Ödevler',
-        icon: Icons.assignment_rounded,
-        badge: assignmentBadge,
       ),
       _NavItemData(
         label: 'Duyurular',
