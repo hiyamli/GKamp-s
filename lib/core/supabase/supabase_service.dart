@@ -761,6 +761,16 @@ class SupabaseService {
         // Ignore unread cleanup errors.
       }
 
+      try {
+        await client
+            .from(_tblGroupMembers)
+            .delete()
+            .eq('group_id', groupId)
+            .eq('profile_id', userId);
+      } catch (_) {
+        // Fallback to hidden conversation if membership delete fails.
+      }
+
       if (_tblHiddenConversations != null) {
         try {
           await client.from(_tblHiddenConversations!).upsert({
@@ -984,6 +994,12 @@ class SupabaseService {
     final id = await _resolveMessageId(groupName: groupName, message: message);
     if (id == null) {
       throw Exception('Mesaj kimliği çözümlenemedi.');
+    }
+
+    try {
+      await client.from(_tblMessages).delete().eq('id', id);
+    } catch (_) {
+      // Fallback to local-only delete
     }
 
     final hidden = MockData.hiddenMessageIdsByConversation.putIfAbsent(
@@ -2440,6 +2456,9 @@ class SupabaseService {
   static Future<void> _loadGroupsAndMembers() async {
     final userId = currentUserId;
     if (userId == null) return;
+
+    await _loadHiddenConversationRows();
+
     _groupIdByName.clear();
 
     final memberRows = await client
@@ -2518,6 +2537,10 @@ class SupabaseService {
     final seenDirectNames = <String>{};
     _groupIdByName.clear();
     for (final group in groupsById.values) {
+      if (group.id != null && _hiddenConversationAtByGroupId.containsKey(group.id)) {
+        continue;
+      }
+
       var displayName = group.name;
       var displayAvatar = group.avatarPath;
 
@@ -2664,7 +2687,7 @@ class SupabaseService {
 
       final senderName =
           senderNameById[row['sender_profile_id'] as String? ?? ''] ??
-          ((row['is_me'] as bool?) ?? false
+          ((row['sender_profile_id'] as String?) == currentUserId
               ? MockData.student.name
               : 'Öğrenci');
 
