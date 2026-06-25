@@ -2,6 +2,7 @@ import 'package:flutter/cupertino.dart';
 import 'package:flutter/material.dart';
 
 import '../../core/data/repository_provider.dart';
+import '../../core/models/mock_models.dart';
 import '../../core/services/cafeteria_scraper_service.dart';
 import '../../theme/colors.dart';
 import '../../widgets/announcement_card.dart';
@@ -25,6 +26,35 @@ class HomePage extends StatefulWidget {
 class _HomePageState extends State<HomePage> {
   String? _todayMenu;
   bool _isLoadingMenu = true;
+
+  static const _weekdayToShort = {
+    DateTime.monday: 'Pzt',
+    DateTime.tuesday: 'Sal',
+    DateTime.wednesday: 'Car',
+    DateTime.thursday: 'Per',
+    DateTime.friday: 'Cum',
+    DateTime.saturday: 'Cmt',
+    DateTime.sunday: 'Paz',
+  };
+
+  String get _todayShort {
+    final now = DateTime.now();
+    // Hafta içi kontrolü: Pazartesi=1 ... Pazar=7
+    if (now.weekday >= 1 && now.weekday <= 7) {
+      return _weekdayToShort[now.weekday] ?? 'Pzt';
+    }
+    return 'Pzt';
+  }
+
+  List<ScheduleItem> get _todaySchedules {
+    final short = _todayShort;
+    return appRepository.schedules
+        .where((s) => s.time.startsWith(short))
+        .toList()
+      ..sort((a, b) => a.time.compareTo(b.time));
+  }
+
+  int get _todayScheduleCount => _todaySchedules.length;
 
   @override
   void initState() {
@@ -74,9 +104,9 @@ class _HomePageState extends State<HomePage> {
                 compact: true,
                 title: 'Günaydın, ${appRepository.student.name}',
                 subtitle: '',
-                badges: const [
-                  _HeroCardWhiteBadge(label: 'Bugun 2 dersin var'),
-                  _HeroCardWhiteBadge(
+                badges: [
+                  _HeroCardWhiteBadge(label: 'Bugun $_todayScheduleCount dersin var'),
+                  const _HeroCardWhiteBadge(
                     label: '3 sinav yaklasiyor',
                     variant: TagBadgeVariant.accent,
                   ),
@@ -88,9 +118,7 @@ class _HomePageState extends State<HomePage> {
                 subtitle: 'Takvimine gore siradaki akademik akışın',
               ),
               const SizedBox(height: 16),
-              ...appRepository.schedules
-                  .take(2)
-                  .map(
+              ..._todaySchedules.take(3).map(
                     (item) => Padding(
                       padding: const EdgeInsets.only(bottom: 7),
                       child: ScheduleCard(

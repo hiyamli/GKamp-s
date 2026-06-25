@@ -1754,9 +1754,9 @@ class SupabaseService {
     if (targetGroup != null && targetGroup.isReadOnly) {
       throw Exception('Bu gruptan ayrıldın. Mesaj gönderemezsin.');
     }
-    final groupId = _groupIdByName[groupName];
+    final groupId = await resolveConversationGroupId(groupName);
     final userId = currentUserId!;
-    if (groupId == null) {
+    if (groupId == null || groupId.isEmpty) {
       throw Exception('Bu konuşma artık aktif değil.');
     }
 

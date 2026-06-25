@@ -38,6 +38,7 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
   StreamSubscription<String>? _conversationEventsSubscription;
   StreamSubscription<RealtimeTableEvent>? _tableEventsSubscription;
   Timer? _conversationEventsDebounce;
+  Timer? _pollingTimer;
   int index = 0;
   int dmBadge = 0;
   int assignmentBadge = 0;
@@ -61,6 +62,7 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
     unawaited(_ensureDataForTab(0));
     unawaited(_bindConversationEvents());
     unawaited(_bindTableRealtime());
+    _startPolling();
     WidgetsBinding.instance.addPostFrameCallback((_) {
       unawaited(_prewarmSecondaryTabs());
     });
@@ -92,6 +94,16 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
       '$_kSeenAnnouncementsPrefix:$userId',
       _seenNewAnnouncements,
     );
+  }
+
+  void _startPolling() {
+    _pollingTimer?.cancel();
+    _pollingTimer = Timer.periodic(const Duration(seconds: 4), (_) {
+      if (mounted) {
+        setState(() { _refreshAllBadges(); });
+        unawaited(SupabaseService.loadAllConversationPreviews(force: true));
+      }
+    });
   }
 
   Future<void> _bindConversationEvents() async {
@@ -330,6 +342,7 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
     _conversationEventsDebounce?.cancel();
     _conversationEventsSubscription?.cancel();
     _tableEventsSubscription?.cancel();
+    _pollingTimer?.cancel();
     _pageController.dispose();
     super.dispose();
   }

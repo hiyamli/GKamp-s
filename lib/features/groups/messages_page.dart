@@ -40,18 +40,21 @@ class _MessagesPageState extends State<MessagesPage> {
   Timer? _messagesRealtimeReconnectTimer;
   bool _messagesRealtimeConnecting = false;
   bool _messagesRealtimeSubscribed = false;
+  Timer? _pollingTimer;
 
   @override
   void initState() {
     super.initState();
     _ensurePreviewsLoaded(force: true);
     unawaited(_bindRealtime());
+    _startPolling();
   }
 
   @override
   void dispose() {
     _realtimeDebounce?.cancel();
     _messagesRealtimeReconnectTimer?.cancel();
+    _pollingTimer?.cancel();
     _conversationSubscription?.cancel();
     _tableEventsSubscription?.cancel();
     final channel = _messagesRealtimeChannel;
@@ -60,6 +63,15 @@ class _MessagesPageState extends State<MessagesPage> {
       _messagesRealtimeChannel = null;
     }
     super.dispose();
+  }
+
+  void _startPolling() {
+    _pollingTimer?.cancel();
+    _pollingTimer = Timer.periodic(const Duration(seconds: 3), (_) {
+      if (mounted) {
+        _schedulePreviewRefresh();
+      }
+    });
   }
 
   Future<void> _bindRealtime() async {

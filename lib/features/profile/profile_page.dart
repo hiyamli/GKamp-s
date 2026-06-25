@@ -3,9 +3,12 @@ import 'package:flutter/material.dart';
 
 import '../../core/data/repository_provider.dart';
 import '../../core/models/mock_models.dart';
+import '../../core/services/ubys_schedule_scraper_service.dart';
+import '../../core/supabase/supabase_service.dart';
 import '../../theme/colors.dart';
 import '../../widgets/floating_icon_button.dart';
 import '../../widgets/glass_card.dart';
+import '../../widgets/primary_button.dart';
 import '../../widgets/tag_badge.dart';
 import 'edit_profile_page.dart';
 import 'general_settings_page.dart';
@@ -39,6 +42,7 @@ class ProfilePage extends StatefulWidget {
 class _ProfilePageState extends State<ProfilePage> {
   late StudentProfile profileState;
   late int avatarIndexState;
+  bool _isScraping = false;
 
   @override
   void initState() {
@@ -78,6 +82,89 @@ class _ProfilePageState extends State<ProfilePage> {
       avatarIndexState = result.avatarIndex;
     });
     widget.onProfileChanged(updated, result.avatarIndex);
+  }
+
+  Future<void> _scrapeCourses() async {
+    final passwordController = TextEditingController();
+    final studentNumber = appRepository.student.number;
+
+    final result = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('UBYS Giriş'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Text(
+              'Kayıtlı dersleri getirmek için UBYS şifrenizi girin.',
+              style: Theme.of(ctx).textTheme.bodyMedium,
+            ),
+            const SizedBox(height: 8),
+            Text(
+              'Öğrenci No: $studentNumber',
+              style: Theme.of(ctx).textTheme.bodySmall?.copyWith(
+                    color: Theme.of(ctx).colorScheme.primary,
+                  ),
+            ),
+            const SizedBox(height: 16),
+            TextField(
+              controller: passwordController,
+              obscureText: true,
+              autofocus: true,
+              decoration: const InputDecoration(
+                hintText: 'UBYS Şifresi',
+                prefixIcon: Icon(Icons.lock_outline, size: 20),
+              ),
+              onSubmitted: (_) => Navigator.of(ctx).pop(true),
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(false),
+            child: const Text('Vazgeç'),
+          ),
+          ElevatedButton(
+            onPressed: () => Navigator.of(ctx).pop(true),
+            child: const Text('Getir'),
+          ),
+        ],
+      ),
+    );
+
+    final password = passwordController.text;
+    passwordController.dispose();
+
+    if (result != true || password.isEmpty) return;
+
+    setState(() => _isScraping = true);
+    try {
+      await UbysScheduleScraperService.fetchAndSaveSchedule(
+        username: studentNumber,
+        password: password,
+      );
+      await SupabaseService.ensureScheduleDataLoaded(force: true);
+      if (mounted) {
+        setState(() => _isScraping = false);
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text('${appRepository.courses.length} ders getirildi!'),
+            backgroundColor: Colors.green.shade700,
+          ),
+        );
+      }
+    } catch (e) {
+      if (mounted) {
+        setState(() => _isScraping = false);
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+                'Hata: ${e.toString().replaceFirst("Exception: ", "")}'),
+            backgroundColor: Colors.red.shade700,
+          ),
+        );
+      }
+    }
   }
 
   List<Color> _avatarColors(int index) {
@@ -217,9 +304,24 @@ class _ProfilePageState extends State<ProfilePage> {
                 ],
               ),
               const SizedBox(height: 22),
-              Text(
-                'Kayıtli Dersler',
-                style: Theme.of(context).textTheme.titleLarge,
+              Row(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                children: [
+                  Text(
+                    'Kayıtli Dersler',
+                    style: Theme.of(context).textTheme.titleLarge,
+                  ),
+                  if (appRepository.courses.isEmpty)
+                    Text(
+                      'Henüz ders yok',
+                      style: Theme.of(context).textTheme.bodySmall,
+                    )
+                  else
+                    Text(
+                      '${appRepository.courses.length} ders',
+                      style: Theme.of(context).textTheme.bodySmall,
+                    ),
+                ],
               ),
               const SizedBox(height: 12),
               ...appRepository.courses.map(
@@ -232,6 +334,14 @@ class _ProfilePageState extends State<ProfilePage> {
                     ),
                   ),
                 ),
+              ),
+              const SizedBox(height: 8),
+              PrimaryButton(
+                label: _isScraping
+                    ? 'Dersler getiriliyor...'
+                    : 'UBYS\'den Getir',
+                icon: _isScraping ? null : Icons.download_rounded,
+                onTap: _isScraping ? null : _scrapeCourses,
               ),
               const SizedBox(height: 22),
               Text('Ayarlar', style: Theme.of(context).textTheme.titleLarge),

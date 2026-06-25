@@ -31,6 +31,9 @@ class _AnnouncementsPageState extends State<AnnouncementsPage> {
       return item.scope == scopeMap[filter];
     }).toList();
 
+    final newCount =
+        appRepository.announcements.where((a) => a.isNew).length;
+
     return CustomScrollView(
       slivers: [
         SliverPadding(
@@ -44,10 +47,10 @@ class _AnnouncementsPageState extends State<AnnouncementsPage> {
                 ),
               ),
               const SizedBox(height: 10),
-              const _HeaderBadgeRow(
+              _HeaderBadgeRow(
                 badges: [
-                  HeroCardBadge(label: '2 yeni'),
-                  HeroCardBadge(
+                  HeroCardBadge(label: '$newCount yeni'),
+                  const HeroCardBadge(
                     label: 'Ders + bölüm',
                     variant: TagBadgeVariant.accent,
                   ),
@@ -73,18 +76,18 @@ class _AnnouncementsPageState extends State<AnnouncementsPage> {
               ),
               const SizedBox(height: 18),
               ...items.map(
-                (item) => Padding(
-                  padding: const EdgeInsets.only(bottom: 12),
-                  child: AnnouncementCard(
-                    item: item,
-                    onTap: () => Navigator.of(context).push(
-                      MaterialPageRoute(
-                        builder: (_) => AnnouncementDetailPage(item: item),
+                  (item) => Padding(
+                    padding: const EdgeInsets.only(bottom: 12),
+                    child: AnnouncementCard(
+                      item: item,
+                      onTap: () => Navigator.of(context).push(
+                        MaterialPageRoute(
+                          builder: (_) => AnnouncementDetailPage(item: item),
+                        ),
                       ),
                     ),
                   ),
                 ),
-              ),
             ]),
           ),
         ),

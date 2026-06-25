@@ -62,6 +62,7 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
   bool _programmaticScrollInFlight = false;
   bool _initialBottomPinActive = true;
   Timer? _initialBottomPinTimer;
+  Timer? _pollingTimer;
   Timer? _activeConversationRealtimeReconnectTimer;
   bool _activeConversationRealtimeConnecting = false;
   bool _activeConversationRealtimeSubscribed = false;
@@ -142,6 +143,7 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
     _initialBottomPinTimer = Timer(const Duration(milliseconds: 1800), () {
       _initialBottomPinActive = false;
     });
+    _startPolling();
     WidgetsBinding.instance.addPostFrameCallback(
       (_) => _scrollToBottom(animated: false),
     );
@@ -679,6 +681,15 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
     return output;
   }
 
+  void _startPolling() {
+    _pollingTimer?.cancel();
+    _pollingTimer = Timer.periodic(const Duration(seconds: 3), (_) {
+      if (mounted) {
+        unawaited(_refreshFromDatabase(keepScrollPosition: true, force: true));
+      }
+    });
+  }
+
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
@@ -687,6 +698,7 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
       ActiveConversationService.setActive(null);
     }
     _initialBottomPinTimer?.cancel();
+    _pollingTimer?.cancel();
     _activeConversationRealtimeReconnectTimer?.cancel();
     _activeMessageRowsSubscription?.cancel();
     _activeUnreadRowsSubscription?.cancel();

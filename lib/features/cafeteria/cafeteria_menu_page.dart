@@ -59,8 +59,18 @@ class _CafeteriaMenuPageState extends State<CafeteriaMenuPage> {
         );
       }).toList();
 
+      // Aynı tarihten yalnızca bir tane göster
+      final seenDates = <DateTime>{};
+      final uniqueMenus = <MenuItemDisplay>[];
+      for (final menu in menus) {
+        final dateOnly = DateTime(menu.menuDate.year, menu.menuDate.month, menu.menuDate.day);
+        if (seenDates.add(dateOnly)) {
+          uniqueMenus.add(menu);
+        }
+      }
+
       setState(() {
-        _menus = menus;
+        _menus = uniqueMenus;
         _isLoading = false;
       });
     } catch (e) {

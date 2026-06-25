@@ -4,6 +4,7 @@ import '../../core/notifications/app_notification_service.dart';
 import '../../core/notifications/notification_runtime_service.dart';
 import '../../core/notifications/notification_scheduler_service.dart';
 import '../../core/notifications/push_notification_service.dart';
+import '../../core/services/ubys_announcement_scraper_service.dart';
 import '../../core/supabase/supabase_service.dart';
 import '../../theme/app_theme.dart';
 import '../auth/login_page.dart';
@@ -21,6 +22,7 @@ class _KampusAppState extends State<KampusApp> {
   StreamSubscription? _authSubscription;
   bool _initialized = false;
   bool _authenticated = false;
+  bool _announcementsSynced = false;
 
   @override
   void initState() {
@@ -47,6 +49,8 @@ class _KampusAppState extends State<KampusApp> {
           setState(() {});
         }),
       );
+      // Bölüm duyurularını arka planda getir
+      unawaited(_syncAnnouncements());
     }
     if (!mounted) return;
     setState(() {
@@ -71,14 +75,16 @@ class _KampusAppState extends State<KampusApp> {
         await PushNotificationService.requestPermissions();
         await NotificationRuntimeService.start();
         await NotificationSchedulerService.rebuildSchedules();
-        unawaited(
-          SupabaseService.warmDeferredUserDataInBackground().then((_) {
-            unawaited(NotificationSchedulerService.rebuildSchedules());
-            if (!mounted) return;
-            setState(() {});
-          }),
-        );
-      } else {
+          unawaited(
+            SupabaseService.warmDeferredUserDataInBackground().then((_) {
+              unawaited(NotificationSchedulerService.rebuildSchedules());
+              if (!mounted) return;
+              setState(() {});
+            }),
+          );
+          unawaited(_syncAnnouncements());
+        } else {
+        _announcementsSynced = false;
         await PushNotificationService.disableForCurrentUser();
         await NotificationSchedulerService.clearScheduledReminders();
         await NotificationRuntimeService.stop();
@@ -89,6 +95,25 @@ class _KampusAppState extends State<KampusApp> {
         _authenticated = session != null;
       });
     });
+  }
+
+  Future<void> _syncAnnouncements() async {
+    if (_announcementsSynced) return;
+    _announcementsSynced = true;
+    try {
+      await UbysAnnouncementScraperService.syncAnnouncements();
+      await SupabaseService.ensureAnnouncementsDataLoaded(force: true);
+
+      // Sınav takvimi PDF'i varsa parse et
+      unawaited(_parseExamPdfs());
+    } catch (_) {}
+  }
+
+  Future<void> _parseExamPdfs() async {
+    // Mevcut sınav verilerini yükle
+    try {
+      await SupabaseService.ensureCalendarDataLoaded(force: true);
+    } catch (_) {}
   }
 
   @override

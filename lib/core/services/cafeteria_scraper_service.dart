@@ -106,11 +106,13 @@ class CafeteriaScraperService {
       for (var menu in menus) {
         final menuDateStr = menu.menuDate.toIso8601String().split('T')[0];
 
-        // Önce aynı tarihli menüyü sil
-        await supabase
-            .from('menu_items')
-            .delete()
-            .eq('menu_date', menuDateStr);
+        // Önce aynı tarihli menüyü silmeyi dene (RLS izin vermezse sorun değil)
+        try {
+          await supabase
+              .from('menu_items')
+              .delete()
+              .eq('menu_date', menuDateStr);
+        } catch (_) {}
 
         // Sonra yeni menüyü ekle
         final data = {
@@ -152,14 +154,18 @@ class CafeteriaScraperService {
       final response = await supabase
           .from('menu_items')
           .select('title')
-          .eq('menu_date', todayStr)
-          .maybeSingle();
+          .eq('menu_date', todayStr);
 
       print('Menü sorgusu yanıtı: $response');
 
-      if (response != null && response['title'] != null) {
-        print('Bulunan menü: ${response['title']}');
-        return response['title'] as String;
+      if (response != null && response is List && response.isNotEmpty) {
+        final titles = response
+            .map((r) => r['title'] as String?)
+            .whereType<String>()
+            .toSet() // Benzersiz menüler
+            .toList();
+        print('Bulunan menü: $titles');
+        return titles.join(', ');
       }
       print('Menü bulunamadı');
       return null;
