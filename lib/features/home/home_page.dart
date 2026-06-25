@@ -11,7 +11,6 @@ import '../../widgets/hero_card.dart';
 import '../../widgets/schedule_card.dart';
 import '../../widgets/section_header.dart';
 import '../../widgets/tag_badge.dart';
-import '../assignments/assignment_detail_page.dart';
 import '../announcements/announcement_detail_page.dart';
 import '../cafeteria/cafeteria_menu_page.dart';
 import '../schedule/schedule_detail_page.dart';
@@ -206,75 +205,6 @@ class _HomePageState extends State<HomePage> {
                   ),
                 ),
               ),
-              const SizedBox(height: 24),
-              const SectionHeader(
-                title: 'Yaklaşan Ödevler',
-                subtitle: 'Oncelikli teslimler ve kalan gunler',
-              ),
-              const SizedBox(height: 16),
-              ...appRepository.assignments
-                  .take(3)
-                  .map(
-                    (item) => Padding(
-                      padding: const EdgeInsets.only(bottom: 12),
-                      child: GlassCard(
-                        child: InkWell(
-                          onTap: () => Navigator.of(context).push(
-                            MaterialPageRoute(
-                              builder: (_) => AssignmentDetailPage(item: item),
-                            ),
-                          ),
-                          child: Row(
-                            children: [
-                              Container(
-                                width: 54,
-                                height: 54,
-                                decoration: BoxDecoration(
-                                  color: item.isOverdue
-                                      ? AppColors.coral.withValues(alpha: 0.16)
-                                      : AppColors.teal.withValues(alpha: 0.16),
-                                  borderRadius: BorderRadius.circular(18),
-                                ),
-                                child: Icon(
-                                  item.isCompleted
-                                      ? Icons.check_rounded
-                                      : Icons.upload_file_rounded,
-                                  color: AppColors.ink,
-                                ),
-                              ),
-                              const SizedBox(width: 14),
-                              Expanded(
-                                child: Column(
-                                  crossAxisAlignment: CrossAxisAlignment.start,
-                                  children: [
-                                    Text(
-                                      item.title,
-                                      style: Theme.of(
-                                        context,
-                                      ).textTheme.titleMedium,
-                                    ),
-                                    const SizedBox(height: 4),
-                                    Text(
-                                      item.deadline,
-                                      style: Theme.of(
-                                        context,
-                                      ).textTheme.bodyMedium,
-                                    ),
-                                  ],
-                                ),
-                              ),
-                              TagBadge(
-                                label: item.timeLeft,
-                                variant: item.isOverdue
-                                    ? TagBadgeVariant.warning
-                                    : TagBadgeVariant.success,
-                              ),
-                            ],
-                          ),
-                        ),
-                      ),
-                    ),
-                  ),
               const SizedBox(height: 24),
               const SectionHeader(
                 title: 'Son Duyurular',

@@ -9,7 +9,6 @@ import '../../core/supabase/supabase_service.dart';
 import '../../widgets/campus_scaffold.dart';
 import '../../widgets/custom_bottom_nav.dart';
 import '../announcements/announcements_page.dart';
-import '../assignments/assignments_page.dart';
 import '../groups/messages_page.dart';
 import '../home/home_page.dart';
 import '../profile/profile_page.dart';
@@ -41,15 +40,12 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
   Timer? _pollingTimer;
   int index = 0;
   int dmBadge = 0;
-  int assignmentBadge = 0;
   int announcementBadge = 0;
   int avatarIndex = 0;
-  int _seenActiveAssignments = 0;
   int _seenNewAnnouncements = 0;
   bool _badgeRefreshInFlight = false;
   bool _badgeRefreshQueued = false;
 
-  static const String _kSeenAssignmentsPrefix = 'main_shell_seen_assignments';
   static const String _kSeenAnnouncementsPrefix =
       'main_shell_seen_announcements';
 
@@ -71,13 +67,10 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
   Future<void> _loadSeenBadgeState() async {
     final prefs = await SharedPreferences.getInstance();
     final userId = SupabaseService.currentUserId ?? 'anon';
-    final seenAssignments =
-        prefs.getInt('$_kSeenAssignmentsPrefix:$userId') ?? 0;
     final seenAnnouncements =
         prefs.getInt('$_kSeenAnnouncementsPrefix:$userId') ?? 0;
     if (!mounted) return;
     setState(() {
-      _seenActiveAssignments = seenAssignments;
       _seenNewAnnouncements = seenAnnouncements;
       _refreshAllBadges();
     });
@@ -86,10 +79,6 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
   Future<void> _persistSeenBadgeState() async {
     final prefs = await SharedPreferences.getInstance();
     final userId = SupabaseService.currentUserId ?? 'anon';
-    await prefs.setInt(
-      '$_kSeenAssignmentsPrefix:$userId',
-      _seenActiveAssignments,
-    );
     await prefs.setInt(
       '$_kSeenAnnouncementsPrefix:$userId',
       _seenNewAnnouncements,
@@ -133,8 +122,7 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
       event,
     ) {
       final table = event.table;
-      if (table == SupabaseService.announcementsTableName ||
-          table == SupabaseService.assignmentsTableName) {
+      if (table == SupabaseService.announcementsTableName) {
         unawaited(_refreshBadgeDataRealtime());
       }
       if (table == SupabaseService.unreadCountsTableName ||
@@ -151,10 +139,7 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
     }
     _badgeRefreshInFlight = true;
     try {
-      await Future.wait([
-        SupabaseService.ensureAssignmentsDataLoaded(force: true),
-        SupabaseService.ensureAnnouncementsDataLoaded(force: true),
-      ]);
+      await SupabaseService.ensureAnnouncementsDataLoaded(force: true);
     } finally {
       _badgeRefreshInFlight = false;
     }
@@ -235,24 +220,13 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
     );
   }
 
-  int _activeAssignmentCount() {
-    return appRepository.assignments
-        .where((item) => !item.isCompleted && !item.isOverdue)
-        .length;
-  }
-
   int _newAnnouncementCount() {
     return appRepository.announcements.where((item) => item.isNew).length;
   }
 
   void _refreshAllBadges() {
     _refreshDmBadge();
-    final activeAssignments = _activeAssignmentCount();
     final newAnnouncements = _newAnnouncementCount();
-    assignmentBadge = (activeAssignments - _seenActiveAssignments).clamp(
-      0,
-      999,
-    );
     announcementBadge = (newAnnouncements - _seenNewAnnouncements).clamp(
       0,
       999,
@@ -261,11 +235,6 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
 
   void _applyBadgeRules(int value) {
     if (value == 3) {
-      _seenActiveAssignments = _activeAssignmentCount();
-      assignmentBadge = 0;
-      unawaited(_persistSeenBadgeState());
-    }
-    if (value == 4) {
       _seenNewAnnouncements = _newAnnouncementCount();
       announcementBadge = 0;
       unawaited(_persistSeenBadgeState());
@@ -297,7 +266,6 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
     return switch (selectedIndex) {
       1 => const [Color(0xFFFABB59), Color(0xFFED7568)],
       2 => const [Color(0xFFED7568), Color(0xFF1A2942)],
-      3 => const [Color(0xFF31A8AD), Color(0xFFFABB59)],
       _ => const [Color(0xFF1A2942), Color(0xFF31A8AD)],
     };
   }
@@ -357,7 +325,6 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
         }),
       ),
       const SchedulePage(),
-      const AssignmentsPage(),
       const AnnouncementsPage(),
     ];
 
@@ -416,7 +383,6 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
         index: index,
         onSelected: _onSelected,
         dmBadge: dmBadge,
-        assignmentBadge: assignmentBadge,
         announcementBadge: announcementBadge,
         pageController: _pageController,
       ),
